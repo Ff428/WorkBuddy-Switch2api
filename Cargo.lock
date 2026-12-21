@@ -4067,6 +4067,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "sha1_smol"
+version = "1.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bbfa15b3dddfee50a0fff136974b3e1bde555604ba463834a7eb7deb6417705d"
+
+[[package]]
 name = "sha2"
 version = "0.10.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4885,6 +4891,7 @@ dependencies = [
  "libc",
  "mio",
  "pin-project-lite",
+ "signal-hook-registry",
  "socket2",
  "tokio-macros",
  "windows-sys 0.61.2",
@@ -5288,6 +5295,7 @@ dependencies = [
  "getrandom 0.4.3",
  "js-sys",
  "serde_core",
+ "sha1_smol",
  "wasm-bindgen",
 ]
 
@@ -5446,7 +5454,7 @@ dependencies = [
 
 [[package]]
 name = "wb-switch-core"
-version = "1.7.18"
+version = "1.7.20"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -5473,7 +5481,7 @@ dependencies = [
 
 [[package]]
 name = "wb-switch-rust"
-version = "1.7.18"
+version = "1.7.20"
 dependencies = [
  "indexmap 1.9.3",
  "objc2",
@@ -5495,7 +5503,7 @@ dependencies = [
 
 [[package]]
 name = "wb-switch-server"
-version = "1.7.18"
+version = "1.7.20"
 dependencies = [
  "axum",
  "rust-embed",

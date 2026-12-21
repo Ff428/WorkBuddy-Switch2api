@@ -125,8 +125,8 @@ function logLabel(result: string): { text: string; tone: "success" | "warning" |
 /** 自动签到配置 + 一键签到 + 日志。 */
 function AutoCheckinCard() {
   const accounts = useAccountsStore((s) => s.accounts);
-  // 只有支持签到的档位（国内版）才需要「不签到」开关；国际版没有签到接口
-  const checkinAccounts = accounts.filter((a) => a.edition !== "international");
+  // 排除名单按账号 id 覆盖国内版和国际版账号；界面开关展示的是「参与自动签到」。
+  const checkinAccounts = accounts;
   // 账号列表平时由账号页拉取；直接打开设置页时 store 可能是空的，这里补拉一次
   useEffect(() => {
     if (useAccountsStore.getState().accounts.length === 0) {
@@ -225,7 +225,7 @@ function AutoCheckinCard() {
     editConfig({ ...cfg, [key]: Number(value) });
   }
 
-  /** 勾选「不自动签到」：按账号 id 记进 excluded_account_ids（随保存配置一起提交）。 */
+  /** 取消勾选「自动签到」时记进 excluded_account_ids（随保存配置一起提交）。 */
   function toggleExcluded(id: string, excluded: boolean) {
     if (!cfg) return;
     const ids = new Set(cfg.excluded_account_ids ?? []);
@@ -303,7 +303,7 @@ function AutoCheckinCard() {
                     const label = a.nickname || a.email || a.uid || a.id;
                     return (
                       <label key={a.id} className="flex cursor-pointer items-center justify-between gap-2 rounded-lg border border-border/60 px-2.5 py-1.5 text-xs">
-                        <span className="min-w-0 truncate" title={label}>{label}</span>
+                        <span className="min-w-0 truncate" title={label}>{label} · {t(a.edition === "international" ? "国际版" : "国内版")}</span>
                         <Switch checked={!excluded} onCheckedChange={(v) => toggleExcluded(a.id, !v)} aria-label={label} />
                       </label>
                     );

@@ -1,4 +1,5 @@
 import { t } from "@/lib/i18n";
+import { cleanCreditErrorMessage } from "@/lib/credit-error";
 import { ArrowRight, Check, CircleCheck, Clock3, Coins, Ellipsis, Loader2, PlaneTakeoff, RefreshCw, Sparkles, Star, Trash2 } from "lucide-react";
 import { useState } from "react";
 
@@ -80,19 +81,6 @@ function formatSwitchedAt(ts: number | null | undefined): string {
   const day = `${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
   if (date.getFullYear() === now.getFullYear()) return `${day} ${time}`;
   return `${date.getFullYear()}-${day} ${time}`;
-}
-
-/**
- * 上游偶尔会把网关的 HTML 错误页当作文案回传（例如 APISIX 的
- * `<html><head><title>401 Authorization Required</title>…`）。
- * 后端已做友好化，这里再兜一层，避免任何路径下把标签渲染到界面上。
- */
-function cleanErrorMessage(message: string | null | undefined): string {
-  const text = (message ?? "").trim();
-  if (!text) return t("积分查询失败");
-  if (!/^<(!doctype|html|head)/i.test(text)) return text;
-  const title = /<title>([^<]*)<\/title>/i.exec(text)?.[1]?.trim();
-  return title ? t("服务端拒绝了请求：{p0}", { p0: (title) }) : t("服务端返回了无法解析的错误响应");
 }
 
 function expiryClass(expired: boolean, expiringSoon: boolean): string {
@@ -204,6 +192,8 @@ interface Props {
   /** 设置账号分组；不传则不显示分组入口。 */
   onSetGroup?: (a: AccountMeta, group: string) => void;
   todayCheckedIn?: boolean;
+  /** 国际版签到活动是否开放；undefined 表示尚未读到状态。 */
+  todayCheckinActive?: boolean;
   /** 今日旅行状态（undefined=查询中/未知，不渲染标签） */
   travelStatus?: TravelStatus;
   credit?: CreditExpiry;
@@ -259,9 +249,10 @@ function ProductCurrentState({ product, compact = false }: { product: "workbuddy
   );
 }
 
-export function AccountCard({ account, onDelete, onCheckin, onRefresh, onSwitch, onSetGroup, todayCheckedIn, travelStatus, credit, creditLoading, creditUpdatedAt, creditPriority, workbuddyActive, codebuddyCliConfigured, codebuddyCliActive, codebuddyCliBusy, onSwitchCodebuddyCli, codebuddyCliLoading, codebuddyCnIdeAvailable, codebuddyCnIdeActive, codebuddyCnIdeBusy, codebuddyCnIdeLoading, onSwitchCodebuddyCnIde, featuresDisabled = true, compact = false }: Props) {
+export function AccountCard({ account, onDelete, onCheckin, onRefresh, onSwitch, onSetGroup, todayCheckedIn, todayCheckinActive, travelStatus, credit, creditLoading, creditUpdatedAt, creditPriority, workbuddyActive, codebuddyCliConfigured, codebuddyCliActive, codebuddyCliBusy, onSwitchCodebuddyCli, codebuddyCliLoading, codebuddyCnIdeAvailable, codebuddyCnIdeActive, codebuddyCnIdeBusy, codebuddyCnIdeLoading, onSwitchCodebuddyCnIde, featuresDisabled = true, compact = false }: Props) {
   const [resourcesOpen, setResourcesOpen] = useState(false);
   const name = account.nickname || account.uid || t("未命名账号");
+  const workbuddyProduct = isInternational(account) ? t("WorkBuddy AI（国际版）") : t("WorkBuddy（国内版）");
   const expired = typeof account.expiresAt === "number" && account.expiresAt < Date.now();
   const avatarClass = avatarTone(name);
   const resources = creditResources(credit);
@@ -269,16 +260,14 @@ export function AccountCard({ account, onDelete, onCheckin, onRefresh, onSwitch,
   const expiringAmount = credit?.ok ? credit.expiringSoonRemaining ?? 0 : 0;
 
   const activeProductCount = [workbuddyActive, codebuddyCliActive, codebuddyCnIdeActive].filter(Boolean).length;
-  /** 国际版没有签到接口（后端也会短路），这里同步隐藏签到相关 UI。 */
-  const checkinSupported = !isInternational(account);
+  /** 国际版签到路径依据社区报告实现；只在活动状态已明确开放时显示手动入口。 */
+  const checkinSupported = !isInternational(account) || todayCheckinActive === true || todayCheckedIn === true;
 
   const statusChips = (
     <>
-      {isInternational(account) && (
-        <Badge variant="warning" className={chipClass}>
-          {t("国际版")}
-        </Badge>
-      )}
+      <Badge variant={isInternational(account) ? "warning" : "secondary"} className={chipClass}>
+        {isInternational(account) ? t("国际版") : t("国内版")}
+      </Badge>
       {(account.group === "desktop" || account.group === "proxy") && (
         <Badge
           variant="secondary"
@@ -292,14 +281,17 @@ export function AccountCard({ account, onDelete, onCheckin, onRefresh, onSwitch,
       {checkinSupported && todayCheckedIn !== undefined && (
         <Badge variant={todayCheckedIn ? "success" : "secondary"} className={cn(chipClass, !todayCheckedIn && "text-muted-foreground")}><CircleCheck /> {todayCheckedIn ? t("已签到") : t("未签到")}</Badge>
       )}
+      {isInternational(account) && todayCheckinActive === false && todayCheckedIn !== true && (
+        <Badge variant="secondary" className={cn(chipClass, "text-muted-foreground")}>{t("签到活动未开放")}</Badge>
+      )}
       {travelChip(travelStatus)}
       {account.credentialsEncrypted ? (
         <Tooltip>
           <TooltipTrigger asChild>
-            <Badge variant="secondary" className={cn(chipClass, "text-muted-foreground")}>{t("密文凭据 · 仅可切换")}</Badge>
+            <Badge variant="secondary" className={cn(chipClass, "text-muted-foreground")}>{t("客户端密文 · 仅可切换")}</Badge>
           </TooltipTrigger>
-          <TooltipContent side="top" className="max-w-72">
-            {t("该账号凭据由客户端加密存储（信封），switch 只能用它切换客户端；查积分、签到、走反代需要重新登录。")}
+          <TooltipContent side="top" className="max-w-80 whitespace-normal">
+            {t("该账号的凭据由 WorkBuddy 客户端加密存储；本工具不会也无法解密。它仍可原样写回用于切换，但查积分、签到、刷新和反代需要明文 token。若要恢复这些功能，请在本应用的账号管理页使用 OAuth 扫码添加重新授权；在官方客户端里重新登录仍可能只得到密文。")}
           </TooltipContent>
         </Tooltip>
       ) : account.needsRelogin ? (
@@ -399,23 +391,23 @@ export function AccountCard({ account, onDelete, onCheckin, onRefresh, onSwitch,
                       </span>
                     </span>
                   </TooltipTrigger>
-                  <TooltipContent side="top">{t("WorkBuddy 当前账号")}</TooltipContent>
+                  <TooltipContent side="top">{t("{p0} 当前账号", { p0: workbuddyProduct })}</TooltipContent>
                 </Tooltip>
               ) : demoModeEnabled ? (
                 <DemoAction>
-                  <Button variant="outline" size="icon" className="size-7 rounded-lg" aria-label={t("设为 WorkBuddy 当前账号")}>
+                  <Button variant="outline" size="icon" className="size-7 rounded-lg" aria-label={t("设为 {p0} 当前账号", { p0: workbuddyProduct })}>
                     <WorkBuddyMark size={15} />
                   </Button>
                 </DemoAction>
               ) : (
                 <Tooltip>
                   <TooltipTrigger asChild>
-                    <Button variant="outline" size="icon" className="size-7 rounded-lg" disabled={featuresDisabled || !onSwitch} onClick={() => onSwitch?.(account)} aria-label={t("设为 WorkBuddy 当前账号")}>
+                    <Button variant="outline" size="icon" className="size-7 rounded-lg" disabled={featuresDisabled || !onSwitch} onClick={() => onSwitch?.(account)} aria-label={t("设为 {p0} 当前账号", { p0: workbuddyProduct })}>
                       <WorkBuddyMark size={15} />
                     </Button>
                   </TooltipTrigger>
                   <TooltipContent side="top" className="space-y-0.5">
-                    <div>{t("设为 WorkBuddy 当前账号（会重启 WorkBuddy）")}</div>
+                    <div>{t("切换后将重启 {p0}", { p0: workbuddyProduct })}</div>
                     <div className="text-muted-foreground">
                       上次设为当前：{formatSwitchedAt(account.lastSwitchedAt)}
                     </div>
@@ -491,9 +483,9 @@ export function AccountCard({ account, onDelete, onCheckin, onRefresh, onSwitch,
         ) : !credit ? (
           <div className="py-3 text-sm text-muted-foreground">{t("等待积分数据…")}</div>
         ) : !credit.ok ? (
-          <div className="flex min-w-0 items-center gap-2 py-3 text-sm text-destructive" title={cleanErrorMessage(credit.error)}>
+          <div className="flex min-w-0 items-center gap-2 py-3 text-sm text-destructive" title={cleanCreditErrorMessage(credit.error)}>
             <Coins className="size-4 shrink-0" />
-            <span className="min-w-0 truncate">{cleanErrorMessage(credit.error)}</span>
+            <span className="min-w-0 truncate">{cleanCreditErrorMessage(credit.error)}</span>
           </div>
         ) : (
           <>
@@ -543,14 +535,14 @@ export function AccountCard({ account, onDelete, onCheckin, onRefresh, onSwitch,
         <footer className="flex flex-wrap items-center gap-2.5 border-t px-5 py-2.5">
           {workbuddyActive ? <ProductCurrentState product="workbuddy" compact /> : demoModeEnabled ? (
             <DemoAction>
-              <Button variant="outline" size="sm" className="h-7 rounded-full px-2.5 pr-3.5 text-xs" aria-label={t("设为 WorkBuddy 当前账号")}>
+              <Button variant="outline" size="sm" className="h-7 rounded-full px-2.5 pr-3.5 text-xs" aria-label={t("设为 {p0} 当前账号", { p0: workbuddyProduct })}>
                 <WorkBuddyMark size={18} /><span>{t("设为当前")}</span>
               </Button>
             </DemoAction>
           ) : (
             <Tooltip>
               <TooltipTrigger asChild>
-                <Button variant="outline" size="sm" className="h-7 rounded-full px-2.5 pr-3.5 text-xs" disabled={featuresDisabled || !onSwitch} onClick={() => onSwitch?.(account)} aria-label={t("设为 WorkBuddy 当前账号")}>
+                <Button variant="outline" size="sm" className="h-7 rounded-full px-2.5 pr-3.5 text-xs" disabled={featuresDisabled || !onSwitch} onClick={() => onSwitch?.(account)} aria-label={t("设为 {p0} 当前账号", { p0: workbuddyProduct })}>
                   <WorkBuddyMark size={18} /><span>{t("设为当前")}</span>
                 </Button>
               </TooltipTrigger>
