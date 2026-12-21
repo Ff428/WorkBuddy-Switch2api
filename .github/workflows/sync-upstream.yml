@@ -1,0 +1,43 @@
+name: sync-upstream
+
+# 定时把上游 cv-superding/WorkBuddy-Switch2api 的 main 合并进本 fork 的 main。
+# 本仓库的修复提交保留在 main 上，上游更新以普通 merge 方式并入；
+# 若与本地修改冲突，任务会失败并提示，不会强推覆盖本地提交。
+
+on:
+  schedule:
+    - cron: "23 */6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-upstream
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    if: github.repository == 'Ff428/WorkBuddy-Switch2api'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Merge upstream main into fork
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          git clone "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" repo
+          cd repo
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git remote add upstream https://github.com/cv-superding/WorkBuddy-Switch2api.git
+          git fetch upstream main
+          if git merge-base --is-ancestor upstream/main HEAD; then
+            echo "Already up to date with upstream/main."
+            exit 0
+          fi
+          if ! git merge --no-edit upstream/main; then
+            echo "::error::Merge conflict with upstream/main. Resolve locally: git fetch upstream && git merge upstream/main"
+            exit 1
+          fi
+          git push origin HEAD:main
