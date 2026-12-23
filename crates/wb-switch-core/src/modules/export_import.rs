@@ -98,6 +98,27 @@ fn merge_import_record(accounts: &mut Vec<Value>, item: &Value) -> MergeOutcome 
         {
             let mut replaced = item.clone();
             account::retain_plaintext_credentials(&mut replaced, existing);
+            // 相同 API 代次不能被旧备份抹掉本机已观察到的桌面轮换记录。
+            if ["access_token", "refresh_token"].iter().all(|key| {
+                account::secret_value(&replaced, key) == account::secret_value(existing, key)
+            }) {
+                if let Some(snapshot) = existing.get("desktop_credentials") {
+                    replaced["desktop_credentials"] = snapshot.clone();
+                }
+            }
+            // 本地展示字段始终以现有记录为准，不接受备份中的旧值覆盖。
+            if let Some(obj) = replaced.as_object_mut() {
+                for key in ["phoneNote", "note", "displayField"] {
+                    match existing.get(key) {
+                        Some(value) => {
+                            obj.insert(key.to_string(), value.clone());
+                        }
+                        None => {
+                            obj.remove(key);
+                        }
+                    }
+                }
+            }
             // 导入记录缺 id 时保留本地 id：账号库不允许出现无 id 记录
             //（删除按 id、列表 key、导出选择都依赖 id）。
             if account::get_str(&replaced, "id").is_none() {
@@ -293,6 +314,58 @@ mod tests {
         assert_eq!(accounts[0]["refresh_token"], "saved-r");
         assert_eq!(accounts[0]["expiresAt"], 123);
         assert_eq!(result.encrypted, 0, "已恢复库内明文时不能提示只能切换账号");
+    }
+
+    #[test]
+    fn importing_backup_never_overwrites_or_injects_local_display_metadata() {
+        let mut accounts = vec![json!({
+            "id": "local", "uid": "u", "edition": "domestic",
+            "access_token": "saved-a", "refresh_token": "saved-r",
+            "phoneNote": "13800138000", "note": "Local note", "displayField": "nickname",
+        })];
+        let text = json!([{
+            "id": "backup", "uid": "u", "edition": "domestic",
+            "access_token": "new-access", "phoneNote": "13900139000",
+            "note": "Stale backup note", "displayField": "phone",
+        }]).to_string();
+        let result = merge_import_records(&mut accounts, &text, &[0]).unwrap();
+        assert_eq!(result.overwritten, 1);
+        assert_eq!(accounts[0]["phoneNote"], "13800138000");
+        assert_eq!(accounts[0]["note"], "Local note");
+        assert_eq!(accounts[0]["displayField"], "nickname");
+
+        let mut no_local_metadata = vec![json!({
+            "id": "local-2", "uid": "u2", "edition": "domestic", "access_token": "saved-a",
+        })];
+        let imported = json!([{
+            "id": "backup-2", "uid": "u2", "edition": "domestic",
+            "access_token": "imported-a", "phoneNote": "13700137000", "note": "foreign note",
+        }]).to_string();
+        merge_import_records(&mut no_local_metadata, &imported, &[0]).unwrap();
+        assert!(no_local_metadata[0].get("phoneNote").is_none());
+        assert!(no_local_metadata[0].get("note").is_none());
+    }
+
+    #[test]
+    fn reimporting_same_api_pair_keeps_the_current_desktop_rotation_snapshot() {
+        let mut accounts = vec![json!({
+            "id": "local", "uid": "import-snapshot-user", "edition": "domestic",
+            "access_token": "api-at", "refresh_token": "api-rt",
+            "desktop_credentials": {"marker": "newer-local-desktop"},
+        })];
+        let text = json!([{
+            "uid": "import-snapshot-user", "edition": "domestic",
+            "access_token": "api-at", "refresh_token": "api-rt",
+            "desktop_credentials": {"marker": "old-backup-desktop"},
+        }]).to_string();
+        merge_import_records(&mut accounts, &text, &[0]).unwrap();
+        assert_eq!(accounts[0]["desktop_credentials"]["marker"], "newer-local-desktop");
+        let new_pair = json!([{
+            "uid": "import-snapshot-user", "edition": "domestic",
+            "access_token": "new-api-at", "refresh_token": "new-api-rt",
+        }]).to_string();
+        merge_import_records(&mut accounts, &new_pair, &[0]).unwrap();
+        assert!(accounts[0].get("desktop_credentials").is_none());
     }
 
     #[test]

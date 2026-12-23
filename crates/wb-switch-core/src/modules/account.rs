@@ -12,6 +12,10 @@ use crate::modules::config::{accounts_file, atomic_write};
 
 static ACCOUNTS_LOCK: Mutex<()> = Mutex::new(());
 
+/// 本地展示字段长度上限（备注名称 / 自填手机号）。
+const NOTE_MAX_CHARS: usize = 32;
+const PHONE_NOTE_MAX_CHARS: usize = 32;
+
 fn load_accounts_from_path(path: &Path) -> Vec<Value> {
     if let Ok(text) = std::fs::read_to_string(path) {
         if let Ok(Value::Array(accounts)) = serde_json::from_str::<Value>(&text) {
@@ -80,11 +84,51 @@ pub fn find_account(account_id: &str) -> Option<Value> {
 }
 
 /// 账号展示名（email → nickname → uid → unknown）。
+/// 从官方 profile_raw 读取脱敏手机号（如 177****6762）。
+fn profile_phone_number(acc: &Value) -> Option<String> {
+    acc.get("profile_raw")
+        .and_then(|p| p.get("phoneNumber"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+/// 账号展示名：固定为「备注（名称） + 手机号」（自填完整号优先，官方脱敏号兜底）。
+///
+/// 旧版 `displayField` 三选一已废弃：字段保留在账号库仅用于兼容旧数据，不参与展示计算。
+/// 回退链 note → email → nickname → uid，保证到期查询、签到、切换等所有位置一致。
 pub fn account_display_name(acc: &Value) -> String {
-    get_str(acc, "email")
+    let name = get_str(acc, "note")
+        .or_else(|| get_str(acc, "email"))
         .or_else(|| get_str(acc, "nickname"))
         .or_else(|| get_str(acc, "uid"))
-        .unwrap_or_else(|| "unknown".to_string())
+        .unwrap_or_else(|| "unknown".to_string());
+    let phone = get_str(acc, "phoneNote").or_else(|| profile_phone_number(acc));
+    match phone {
+        Some(phone) if phone != name => format!("{name} {}", mask_phone_for_display(&phone)),
+        _ => name,
+    }
+}
+
+fn mask_phone_for_display(phone: &str) -> String {
+    let digit_count = phone.chars().filter(char::is_ascii_digit).count();
+    if digit_count < 7 {
+        return phone.to_string();
+    }
+    let mask_end = digit_count - 4;
+    let mut digit_index = 0;
+    phone
+        .chars()
+        .map(|ch| {
+            if !ch.is_ascii_digit() {
+                return ch;
+            }
+            let masked = (3..mask_end).contains(&digit_index);
+            digit_index += 1;
+            if masked { '*' } else { ch }
+        })
+        .collect()
 }
 
 /// 把任意 JSON 值收敛成「字符串或 null」。
@@ -154,6 +198,11 @@ pub fn account_meta(acc: &Value) -> Value {
         "uid": str_or_null(acc.get("uid")),
         "email": str_or_null(acc.get("email")),
         "nickname": str_or_null(acc.get("nickname")),
+        "phoneNumber": profile_phone_number(acc).map(Value::String).unwrap_or(Value::Null),
+        // 本地展示字段：备注名称 / 用户自填完整手机号 / 显示选择。
+        "phoneNote": str_or_null(acc.get("phoneNote")),
+        "note": str_or_null(acc.get("note")),
+        "displayField": str_or_null(acc.get("displayField")),
         "enterpriseName": str_or_null(acc.get("enterpriseName")),
         "expiresAt": num_or_null(acc.get("expiresAt")),
         "refreshExpiresAt": num_or_null(acc.get("refreshExpiresAt")),
@@ -274,6 +323,13 @@ pub fn upsert_collected_account(accounts: &mut Vec<Value>, mut collected: Value)
                 collected[key] = value.clone();
             }
         }
+        // 本地展示字段（备注 / 自填手机号 / 显示选择）不从官方采集数据来：
+        // 命中已有账号时保留原值，避免扫码/导入覆盖掉用户备注。
+        for key in ["phoneNote", "note", "displayField"] {
+            if let Some(value) = existing.get(key) {
+                collected[key] = value.clone();
+            }
+        }
         if let Some(existing_id) = existing.get("id").cloned() {
             collected["id"] = existing_id;
         }
@@ -285,6 +341,7 @@ pub fn upsert_collected_account(accounts: &mut Vec<Value>, mut collected: Value)
         if let Some(created_at) = existing.get("createdAt").cloned() {
             collected["createdAt"] = created_at;
         }
+        retain_bound_desktop_credentials(&mut collected, existing);
         // 命中身份后补齐 id：老库里缺 id 的记录在这一步被收敛，
         // 之后每轮刷新都按 id 命中，不再新增副本。
         ensure_account_id(&mut collected);
@@ -353,8 +410,8 @@ pub fn upsert_account(updated: &Value) -> std::io::Result<()> {
         .map_err(std::io::Error::other)
 }
 
-/// Replace credentials with the just-stopped official client's snapshot for the same UID/edition.
-/// Unlike ordinary upserts, do not retain older plaintext credentials over client envelopes.
+/// Save an opaque desktop snapshot without replacing the independently authorized API pair.
+/// The binding is checked against the current store inside the account transaction.
 pub(crate) fn persist_client_credentials(updated: &Value) -> Result<Value, String> {
     update_accounts(|accounts| {
         let index = replace_client_credentials_in(accounts, updated)?;
@@ -381,31 +438,55 @@ fn replace_client_credentials_in(accounts: &mut [Value], updated: &Value) -> Res
         .or_else(|| accounts.iter().position(matches_identity))
         .ok_or_else(|| "账号库中找不到对应版本和 UID 的账号，无法同步客户端凭据".to_string())?;
 
-    let saved = &mut accounts[index];
-    for key in [
-        "access_token",
-        "refresh_token",
-        "token_type",
-        "domain",
-        "expiresAt",
-        "refreshExpiresAt",
-        "refreshedAt",
-        "auth_raw",
-    ] {
-        match updated.get(key) {
-            Some(value) => saved[key] = value.clone(),
-            None => {
-                if let Some(object) = saved.as_object_mut() {
-                    object.remove(key);
-                }
-            }
+    let snapshot = updated.get("desktop_credentials")
+        .filter(|snapshot| desktop_snapshot_matches(&accounts[index], snapshot))
+        .ok_or_else(|| "客户端凭据快照身份或 API 凭据绑定已改变，请重新采集".to_string())?;
+    accounts[index]["desktop_credentials"] = snapshot.clone();
+    Ok(index)
+}
+
+const DESKTOP_CREDENTIAL_FIELDS: &[&str] = &[
+    "access_token", "refresh_token", "token_type", "domain", "expiresAt",
+    "refreshExpiresAt", "refreshedAt", "auth_raw",
+];
+
+fn desktop_snapshot_matches(account: &Value, snapshot: &Value) -> bool {
+    use crate::modules::edition::edition_of;
+    snapshot.is_object()
+        && get_str(account, "uid").is_some()
+        && get_str(snapshot, "uid") == get_str(account, "uid")
+        && get_str(snapshot, "edition").as_deref() == Some(edition_of(account).key())
+        && edition_of(snapshot) == edition_of(account)
+        && snapshot.get("api_access_token") == Some(&secret_value(account, "access_token").unwrap_or(Value::Null))
+        && snapshot.get("api_refresh_token") == Some(&secret_value(account, "refresh_token").unwrap_or(Value::Null))
+        && secret_value(snapshot, "access_token").is_some()
+}
+
+/// Project only a still-bound desktop generation; absent metadata must not fall back to API data.
+pub(crate) fn desktop_credentials_for_switch(account: &Value) -> Option<Value> {
+    let snapshot = account.get("desktop_credentials")?;
+    if !desktop_snapshot_matches(account, snapshot) {
+        return None;
+    }
+    let mut desktop = account.clone();
+    let object = desktop.as_object_mut()?;
+    for &field in DESKTOP_CREDENTIAL_FIELDS {
+        match snapshot.get(field) {
+            Some(value) => { object.insert(field.to_string(), value.clone()); }
+            None => { object.remove(field); }
         }
     }
-    saved.as_object_mut().unwrap().remove("needs_relogin");
-    saved.as_object_mut().unwrap().remove("needs_relogin_reason");
-    saved["session_revoked"] = json!(false);
-    sync_credentials_encrypted(saved);
-    Ok(index)
+    Some(desktop)
+}
+
+fn retain_bound_desktop_credentials(account: &mut Value, saved: &Value) {
+    // Only the dedicated snapshot transaction may replace a currently bound snapshot.
+    // In-flight background account clones can contain an older snapshot or none at all.
+    if let Some(snapshot) = saved.get("desktop_credentials")
+        .filter(|snapshot| desktop_snapshot_matches(account, snapshot))
+    {
+        account["desktop_credentials"] = snapshot.clone();
+    }
 }
 
 /// 内存实现，便于单测。
@@ -434,6 +515,17 @@ pub(crate) fn upsert_account_in(accounts: &mut Vec<Value>, updated: &Value) {
         Some(index) => {
             let mut next = updated.clone();
             retain_plaintext_credentials(&mut next, &accounts[index]);
+            retain_bound_desktop_credentials(&mut next, &accounts[index]);
+            // 本地展示字段（备注 / 自填手机号 / 显示选择）不从官方数据来：updated 缺失时保留已有值。
+            if let Some(obj) = next.as_object_mut() {
+                for key in ["phoneNote", "note", "displayField"] {
+                    if !obj.contains_key(key) {
+                        if let Some(v) = accounts[index].get(key) {
+                            obj.insert(key.to_string(), v.clone());
+                        }
+                    }
+                }
+            }
             sync_credentials_encrypted(&mut next);
             // 按 uid 命中时以本地 id 为准（即使刷新对象带了另一个 id）。
             if uid_index.is_some() {
@@ -607,6 +699,109 @@ mod tests {
     }
 
     #[test]
+    fn desktop_snapshot_persistence_preserves_api_credentials_and_revocation() {
+        let root = json!({
+            "id":"snapshot-cn", "uid":"snapshot-u", "edition":"domestic",
+            "access_token":"api-a", "refresh_token":"api-r", "token_type":"Bearer",
+            "expiresAt":1234, "refreshExpiresAt":5678, "refreshedAt":100,
+            "auth_raw":{"api":"original"}, "credentials_encrypted":false,
+            "needs_relogin":true, "needs_relogin_reason":"revoked",
+            "session_revoked":true, "refresh_failure":"revoked"
+        });
+        let other = json!({"uid":"snapshot-u", "edition":"international", "access_token":"other"});
+        let mut accounts = vec![root.clone(), other.clone()];
+        let snapshot = json!({
+            "uid":"snapshot-u", "edition":"domestic",
+            "access_token":{"$wbEncrypted":1,"envelope":"synthetic-a"},
+            "refresh_token":{"$wbEncrypted":1,"envelope":"synthetic-r"},
+            "expiresAt":9999, "auth_raw":{"desktop":"opaque"},
+            "api_access_token":"api-a", "api_refresh_token":"api-r"
+        });
+        let mut updated = root.clone();
+        updated["desktop_credentials"] = snapshot.clone();
+        assert_eq!(replace_client_credentials_in(&mut accounts, &updated).unwrap(), 0);
+        let mut expected = root;
+        expected["desktop_credentials"] = snapshot;
+        assert_eq!(accounts[0], expected, "only the opaque snapshot may change");
+        assert_eq!(accounts[1], other);
+        assert!(account_meta(&accounts[0]).get("desktop_credentials").is_none());
+    }
+
+    #[test]
+    fn desktop_snapshot_persistence_rejects_stale_api_binding_without_mutation() {
+        let root = json!({"uid":"snapshot-u", "edition":"international", "access_token":"new-a", "refresh_token":"new-r"});
+        let mut accounts = vec![root.clone()];
+        let updated = json!({"uid":"snapshot-u", "edition":"international", "desktop_credentials":{
+            "uid":"snapshot-u", "edition":"international", "access_token":"desktop-a",
+            "api_access_token":"old-a", "api_refresh_token":"old-r"
+        }});
+        assert!(replace_client_credentials_in(&mut accounts, &updated).is_err());
+        assert_eq!(accounts, vec![root]);
+    }
+
+    #[test]
+    fn desktop_snapshot_projection_is_whole_generation_and_invalidates_on_new_api_pair() {
+        let mut account = json!({
+            "uid":"projection-u", "edition":"international", "access_token":"api-a", "refresh_token":"api-r",
+            "expiresAt":500, "refreshExpiresAt":600, "refreshedAt":100,
+            "token_type":"Bearer", "domain":"www.workbuddy.ai", "auth_raw":{"api":true},
+            "needs_relogin":true, "session_revoked":true,
+            "desktop_credentials":{
+                "uid":"projection-u", "edition":"international", "access_token":{"$wbEncrypted":1},
+                "api_access_token":"api-a", "api_refresh_token":"api-r", "expiresAt":900
+            }
+        });
+        let desktop = desktop_credentials_for_switch(&account).unwrap();
+        assert!(is_envelope(&desktop, "access_token"));
+        assert_eq!(desktop["expiresAt"], 900);
+        for field in ["refresh_token", "refreshExpiresAt", "refreshedAt", "token_type", "domain", "auth_raw"] {
+            assert!(desktop.get(field).is_none(), "must not fill {field} from the API generation");
+        }
+        assert_eq!(desktop["needs_relogin"], true);
+        assert_eq!(desktop["session_revoked"], true);
+        for field in ["uid", "edition", "api_access_token", "api_refresh_token", "access_token"] {
+            let mut invalid = account.clone();
+            invalid["desktop_credentials"].as_object_mut().unwrap().remove(field);
+            assert!(desktop_credentials_for_switch(&invalid).is_none(), "missing {field}");
+        }
+        account["access_token"] = json!("oauth-a");
+        assert!(desktop_credentials_for_switch(&account).is_none());
+        account["access_token"] = json!("api-a");
+        account["refresh_token"] = json!("oauth-r");
+        assert!(desktop_credentials_for_switch(&account).is_none());
+    }
+
+    #[test]
+    fn desktop_snapshot_survives_same_pair_collection_and_background_upsert() {
+        let root = json!({
+            "id":"merge-u", "uid":"merge-u", "edition":"international",
+            "access_token":"api-a", "refresh_token":"api-r",
+            "desktop_credentials":{
+                "uid":"merge-u", "edition":"international", "access_token":{"$wbEncrypted":1},
+                "api_access_token":"api-a", "api_refresh_token":"api-r"
+            }
+        });
+        let mut accounts = vec![root.clone()];
+        let mut update = root.clone();
+        update.as_object_mut().unwrap().remove("desktop_credentials");
+        upsert_account_in(&mut accounts, &update);
+        assert_eq!(accounts[0]["desktop_credentials"], root["desktop_credentials"]);
+        let collected = upsert_collected_account(&mut accounts, update.clone());
+        assert_eq!(collected["desktop_credentials"], root["desktop_credentials"]);
+        let mut stale_update = update.clone();
+        stale_update["desktop_credentials"] = root["desktop_credentials"].clone();
+        stale_update["desktop_credentials"]["access_token"] = json!("outdated-desktop-a");
+        upsert_account_in(&mut accounts, &stale_update);
+        assert_eq!(accounts[0]["desktop_credentials"], root["desktop_credentials"], "background saves cannot roll back a newer snapshot");
+        let collected = upsert_collected_account(&mut accounts, stale_update);
+        assert_eq!(collected["desktop_credentials"], root["desktop_credentials"]);
+        update["access_token"] = json!("oauth-a");
+        update["refresh_token"] = json!("oauth-r");
+        let authorized = upsert_collected_account(&mut accounts, update);
+        assert!(desktop_credentials_for_switch(&authorized).is_none());
+    }
+
+    #[test]
     fn client_credential_reconciliation_preserves_envelopes_and_edition_identity() {
         let envelope = json!({ "$wbEncrypted": 1, "envelope": "synthetic-client-envelope" });
         let mut accounts = vec![
@@ -632,16 +827,20 @@ mod tests {
             } },
         });
 
-        let index = replace_client_credentials_in(&mut accounts, &current).unwrap();
+        let mut snapshot = current;
+        snapshot["api_access_token"] = json!("stale-access");
+        snapshot["api_refresh_token"] = json!("stale-refresh");
+        let mut updated = accounts[0].clone();
+        updated["desktop_credentials"] = snapshot.clone();
+        let index = replace_client_credentials_in(&mut accounts, &updated).unwrap();
         assert_eq!(index, 0);
-        assert_eq!(accounts[0]["id"], "domestic-u1", "retain the account-store identity");
-        assert_eq!(accounts[0]["group"], "work", "retain unrelated account metadata");
-        assert_eq!(accounts[0]["access_token"], current["access_token"], "preserve the encrypted envelope verbatim");
-        assert_eq!(accounts[0]["refresh_token"], current["refresh_token"]);
-        assert_eq!(accounts[0]["auth_raw"], current["auth_raw"]);
-        assert_eq!(accounts[0]["credentials_encrypted"], true);
-        assert!(accounts[0].get("needs_relogin").is_none(), "current client credentials heal stale relogin state");
-        assert_eq!(accounts[1]["access_token"], "other-edition-access", "do not update another edition's same UID");
+        assert_eq!(accounts[0]["id"], "domestic-u1");
+        assert_eq!(accounts[0]["group"], "work");
+        assert_eq!(accounts[0]["access_token"], "stale-access");
+        assert_eq!(accounts[0]["refresh_token"], "stale-refresh");
+        assert_eq!(accounts[0]["needs_relogin"], true);
+        assert_eq!(accounts[0]["desktop_credentials"], snapshot);
+        assert_eq!(accounts[1]["access_token"], "other-edition-access");
 
         let unknown_identity = json!({
             "uid": "u2", "edition": "international", "access_token": "synthetic-a", "refresh_token": "synthetic-r"
@@ -818,6 +1017,48 @@ mod tests {
     }
 
     #[test]
+    fn display_metadata_update_waits_for_refresh_and_preserves_rotated_credentials() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+        let root = std::env::temp_dir().join(format!("wb-display-race-{}", uuid::Uuid::new_v4()));
+        let path = root.join("accounts.json");
+        save_accounts_to_path(&path, &[json!({
+            "id": "account", "uid": "uid", "access_token": "old-access", "refresh_token": "old-refresh",
+        })]).unwrap();
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let refresh_path = path.clone();
+        let refresh = std::thread::spawn(move || update_accounts_at_path(&refresh_path, |accounts| {
+            accounts[0]["access_token"] = json!("new-access");
+            accounts[0]["refresh_token"] = json!("new-refresh");
+            entered_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+            Ok(())
+        }).unwrap());
+        entered_rx.recv().unwrap();
+        let (display_tx, display_rx) = mpsc::channel();
+        let display_path = path.clone();
+        let display = std::thread::spawn(move || {
+            let result = update_account_display_at_path(
+                &display_path,
+                "account",
+                &json!({"note": "Work account"}),
+            );
+            display_tx.send(result).unwrap();
+        });
+        assert!(display_rx.recv_timeout(Duration::from_millis(50)).is_err());
+        release_tx.send(()).unwrap();
+        refresh.join().unwrap();
+        display.join().unwrap();
+        display_rx.recv().unwrap().unwrap();
+        let saved = load_accounts_from_path(&path);
+        assert_eq!(saved[0]["access_token"], "new-access");
+        assert_eq!(saved[0]["refresh_token"], "new-refresh");
+        assert_eq!(saved[0]["note"], "Work account");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn retained_rejected_refresh_token_keeps_its_relogin_state() {
         let mut accounts = vec![json!({
             "id":"a","uid":"u","access_token":"old-a","refresh_token":"revoked-r",
@@ -985,6 +1226,183 @@ mod tests {
         let empty = account_meta(&json!({"id": "a2", "uid": "u2"}));
         assert!(empty["lastSwitchedAt"].is_null());
     }
+    // -----------------------------------------------------------------------
+    // 本地展示字段：备注 / 自填手机号 / 显示字段选择
+    // -----------------------------------------------------------------------
+
+    /// displayField = note / phone 时优先取对应字段，取不到回退原兜底链。
+    #[test]
+    fn display_name_ignores_legacy_display_field() {
+        let mut acc = account("a-1", Some("uid-1"), "小明", None);
+        acc["note"] = json!("工作号");
+        acc["profile_raw"] = json!({"phoneNumber": "13800138000"});
+        let expected = "工作号 138****8000";
+        assert_eq!(account_display_name(&acc), expected);
+
+        // 旧版 displayField 残留任意值都不影响展示（固定「备注 + 手机号」）。
+        for field in ["note", "phone", "nickname", "email"] {
+            acc["displayField"] = json!(field);
+            assert_eq!(account_display_name(&acc), expected, "displayField={field} 不应改变展示");
+        }
+
+        acc["note"] = Value::Null;
+        assert_eq!(account_display_name(&acc), "小明 138****8000", "备注为空应回退昵称");
+        acc["profile_raw"] = Value::Null;
+        assert_eq!(account_display_name(&acc), "小明", "无手机号只显示昵称");
+    }
+
+    /// 备注/手机号同时存在时，所有展示名统一为「名称 + 手机号」。
+    #[test]
+    fn display_name_appends_phone_to_note() {
+        let mut acc = account("a-1", Some("uid-1"), "小明", None);
+        acc["note"] = json!("春龙");
+        acc["phoneNote"] = json!("18127085326");
+        assert_eq!(account_display_name(&acc), "春龙 181****5326");
+
+        // 旧 displayField=phone 残留不影响：仍固定「备注 + 脱敏手机号」。
+        acc["displayField"] = json!("phone");
+        assert_eq!(account_display_name(&acc), "春龙 181****5326");
+
+        // 没有自填号时用官方脱敏号兜底。
+        acc["phoneNote"] = Value::Null;
+        acc["profile_raw"] = json!({"phoneNumber": "181****5326"});
+        assert_eq!(account_display_name(&acc), "春龙 181****5326");
+    }
+
+    /// account_meta 下发手机号（实时读 profile_raw）、备注与显示字段。
+    #[test]
+    fn account_meta_exposes_phone_note_and_display_field() {
+        let mut acc = account("a-1", Some("uid-1"), "小明", None);
+        acc["profile_raw"] = json!({"phoneNumber": "13800138000"});
+        acc["note"] = json!("工作号");
+        acc["displayField"] = json!("phone");
+        let meta = account_meta(&acc);
+        assert_eq!(meta["phoneNumber"], "13800138000");
+        assert_eq!(meta["note"], "工作号");
+        assert_eq!(meta["displayField"], "phone");
+
+        // profile_raw 缺失或异常形态：手机号折叠为 null，不泄露对象。
+        let bare = account("a-2", Some("uid-2"), "小红", None);
+        let meta = account_meta(&bare);
+        assert!(meta["phoneNumber"].is_null());
+        assert!(meta["note"].is_null());
+        assert!(meta["displayField"].is_null());
+    }
+
+    /// 更新接口：设置 / 清空备注、切换显示字段、只更新传入项。
+    #[test]
+    fn update_account_display_sets_note_and_field() {
+        let mut accounts = vec![account("a-1", Some("uid-1"), "小明", None)];
+
+        let updated = update_account_display_in(
+            &mut accounts,
+            "a-1",
+            &json!({"note": "  工作号  ", "displayField": "note"}),
+        )
+        .expect("valid patch should apply");
+        assert_eq!(updated["note"], "工作号", "备注应 trim");
+        assert_eq!(updated["displayField"], "note");
+
+        // 只改显示字段：备注保持。
+        update_account_display_in(&mut accounts, "a-1", &json!({"displayField": "nickname"}))
+            .expect("field-only patch should apply");
+        assert_eq!(accounts[0]["note"], "工作号");
+        assert_eq!(accounts[0]["displayField"], "nickname");
+
+        // 显式 null 与纯空白都等价于清空。
+        update_account_display_in(&mut accounts, "a-1", &json!({"note": null}))
+            .expect("null note should clear");
+        assert!(accounts[0]["note"].is_null());
+        update_account_display_in(&mut accounts, "a-1", &json!({"note": "   "}))
+            .expect("blank note should clear");
+        assert!(accounts[0]["note"].is_null());
+    }
+
+    /// 自填手机号：trim、清空、下发 meta，并作为 phone 显示字段的优先值。
+    #[test]
+    fn update_account_display_phone_note() {
+        let mut accounts = vec![account("a-1", Some("uid-1"), "小明", None)];
+
+        let updated = update_account_display_in(
+            &mut accounts,
+            "a-1",
+            &json!({"phoneNote": " 138 0013 8000 ", "displayField": "phone"}),
+        )
+        .expect("valid phone note should apply");
+        assert_eq!(updated["phoneNote"], "138 0013 8000");
+        assert_eq!(account_meta(&updated)["phoneNote"], "138 0013 8000");
+        // 固定「名称 + 手机号」：无备注时名称回退昵称，不再因 displayField=phone 只显示号码。
+        assert_eq!(account_display_name(&updated), "小明 138 **** 8000");
+
+        update_account_display_in(&mut accounts, "a-1", &json!({"phoneNote": null}))
+            .expect("null phone note should clear");
+        assert!(accounts[0]["phoneNote"].is_null());
+        assert!(account_meta(&accounts[0])["phoneNote"].is_null());
+
+        let long = "1".repeat(PHONE_NOTE_MAX_CHARS + 1);
+        assert!(
+            update_account_display_in(&mut accounts, "a-1", &json!({"phoneNote": long})).is_err(),
+            "超长手机号应拒绝"
+        );
+    }
+
+    /// 更新接口的校验：非法字段 / 未知 id / 超长备注都不写入。
+    #[test]
+    fn update_account_display_rejects_invalid_patch() {
+        let mut accounts = vec![account("a-1", Some("uid-1"), "小明", None)];
+
+        assert!(
+            update_account_display_in(&mut accounts, "a-1", &json!({"displayField": "email"}))
+                .is_err(),
+            "非白名单显示字段应拒绝"
+        );
+        assert!(
+            update_account_display_in(&mut accounts, "a-1", &json!({"note": 42})).is_err(),
+            "非字符串备注应拒绝"
+        );
+        assert!(
+            update_account_display_in(&mut accounts, "missing", &json!({"note": "x"})).is_err(),
+            "未知账号应报错"
+        );
+        let long = "字".repeat(NOTE_MAX_CHARS + 1);
+        assert!(
+            update_account_display_in(&mut accounts, "a-1", &json!({"note": long})).is_err(),
+            "超长备注应拒绝"
+        );
+        // 任一失败都不应留下部分更新。
+        assert!(accounts[0].get("note").is_none());
+        assert!(accounts[0].get("displayField").is_none());
+    }
+
+    /// 采集合并（扫码重登）保留本地备注与显示选择。
+    #[test]
+    fn collected_upsert_preserves_local_display_fields() {
+        let mut existing = account("a-1", Some("uid-1"), "小明", None);
+        existing["note"] = json!("工作号");
+        existing["displayField"] = json!("note");
+        let mut accounts = vec![existing];
+
+        let collected = account("a-1", Some("uid-1"), "小明（官方更新）", None);
+        let saved = upsert_collected_account(&mut accounts, collected);
+        assert_eq!(saved["note"], "工作号");
+        assert_eq!(saved["displayField"], "note");
+        assert_eq!(saved["nickname"], "小明（官方更新）");
+    }
+
+    /// token 刷新路径（upsert_account_in）保留本地展示字段。
+    #[test]
+    fn refresh_upsert_preserves_local_display_fields() {
+        let mut existing = account("a-1", Some("uid-1"), "小明", None);
+        existing["note"] = json!("工作号");
+        existing["displayField"] = json!("phone");
+        let mut accounts = vec![existing];
+
+        let refreshed = account("a-1", Some("uid-1"), "小明", None);
+        upsert_account_in(&mut accounts, &refreshed);
+        assert_eq!(accounts[0]["note"], "工作号");
+        assert_eq!(accounts[0]["displayField"], "phone");
+    }
+
 }
 
 /// 删除账号（按 id）。
@@ -1015,6 +1433,91 @@ pub(crate) fn mark_switched_in(accounts: &mut [Value], account_id: &str, at: i64
         }
         None => false,
     }
+}
+
+/// 更新账号本地展示字段（备注 / 自填手机号 / 显示选择），落盘并返回 account_meta。
+pub fn update_account_display(account_id: &str, patch: &Value) -> Result<Value, String> {
+    update_account_display_at_path(&accounts_file(), account_id, patch)
+}
+
+fn update_account_display_at_path(
+    path: &Path,
+    account_id: &str,
+    patch: &Value,
+) -> Result<Value, String> {
+    update_accounts_at_path(path, |accounts| {
+        let updated = update_account_display_in(accounts, account_id, patch)?;
+        Ok(account_meta(&updated))
+    })
+}
+
+/// 更新账号展示字段的内存实现（不落盘，便于单测）。
+/// 校验失败时不修改任何记录；成功时返回更新后的完整记录。
+pub fn update_account_display_in(
+    accounts: &mut [Value],
+    account_id: &str,
+    patch: &Value,
+) -> Result<Value, String> {
+    let index = accounts
+        .iter()
+        .position(|a| get_str(a, "id").as_deref() == Some(account_id))
+        .ok_or_else(|| "账号不存在".to_string())?;
+
+    let note_update = match patch.get("note") {
+        None => None,
+        Some(Value::Null) => Some(Value::Null),
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                Some(Value::Null)
+            } else if trimmed.chars().count() > NOTE_MAX_CHARS {
+                return Err(format!("备注不能超过 {NOTE_MAX_CHARS} 个字符"));
+            } else {
+                Some(Value::String(trimmed.to_string()))
+            }
+        }
+        Some(_) => return Err("备注格式无效".to_string()),
+    };
+    let phone_note_update = match patch.get("phoneNote") {
+        None => None,
+        Some(Value::Null) => Some(Value::Null),
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                Some(Value::Null)
+            } else if trimmed.chars().count() > PHONE_NOTE_MAX_CHARS {
+                return Err(format!("手机号不能超过 {PHONE_NOTE_MAX_CHARS} 个字符"));
+            } else {
+                Some(Value::String(trimmed.to_string()))
+            }
+        }
+        Some(_) => return Err("手机号格式无效".to_string()),
+    };
+    let field_update = match patch.get("displayField") {
+        None => None,
+        Some(value) => {
+            let field = value.as_str().unwrap_or("");
+            if !matches!(field, "nickname" | "phone" | "note") {
+                return Err("显示字段无效".to_string());
+            }
+            Some(Value::String(field.to_string()))
+        }
+    };
+
+    let obj = accounts[index]
+        .as_object_mut()
+        .ok_or_else(|| "账号记录损坏".to_string())?;
+    if let Some(note) = note_update {
+        obj.insert("note".to_string(), note);
+    }
+    if let Some(phone_note) = phone_note_update {
+        obj.insert("phoneNote".to_string(), phone_note);
+    }
+    if let Some(field) = field_update {
+        obj.insert("displayField".to_string(), field);
+    }
+
+    Ok(accounts[index].clone())
 }
 
 /// 导入本机当前账号（从认证文件读取）。

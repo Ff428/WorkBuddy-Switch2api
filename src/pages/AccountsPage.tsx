@@ -3,6 +3,7 @@ import { useEffect, useState } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
 import { toast } from "sonner";
 import {
+  CalendarClock,
   Columns3,
   Download,
   FileDown,
@@ -15,6 +16,8 @@ import {
 } from "lucide-react";
 
 import { AccountCard } from "@/components/account-card";
+import { AccountInfoDialog } from "@/components/account-info-dialog";
+import { CreditExpiryDialog } from "@/components/credit-expiry-dialog";
 import { DemoAction } from "@/components/demo-action";
 import { CodeBuddyCnIdeMark, CodeBuddyMark, StatusDot, WorkBuddyMark } from "@/components/product-marks";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
@@ -37,6 +40,7 @@ import { OAuthLoginDialog } from "@/components/oauth-login-dialog";
 import { SwitchAccountDialog } from "@/components/switch-account-dialog";
 import * as api from "@/lib/api";
 import { EDITIONS, editionLabel, isInternational, accountGroupLabel, type AccountMeta, type CheckinConfig, type CreditExpiry, type TravelConfig, type TravelStatus } from "@/lib/types";
+import { displayName } from "@/lib/account-display";
 import { currentAccountLabel, isWorkbuddyCurrent } from "@/lib/current-account";
 import { cn } from "@/lib/utils";
 import { useAccountsStore } from "@/stores/accounts";
@@ -138,6 +142,10 @@ export default function AccountsPage() {
   const [importOpen, setImportOpen] = useState(false);
   const [switchAccount, setSwitchAccount] = useState<AccountMeta | null>(null);
   const [importing, setImporting] = useState(false);
+  /** 账号信息弹窗目标（null=关闭） */
+  const [infoTarget, setInfoTarget] = useState<AccountMeta | null>(null);
+  /** 积分到期查询弹窗 */
+  const [expiryOpen, setExpiryOpen] = useState(false);
   const [autoCheckinConfig, setAutoCheckinConfig] = useState<CheckinConfig | null>(null);
   const [autoCheckinSaving, setAutoCheckinSaving] = useState(false);
   /** 账号 id -> 今日签到状态与活动开放状态（undefined=查询中/未知） */
@@ -826,6 +834,21 @@ export default function AccountsPage() {
                 <TooltipTrigger asChild>
                   <Button
                     variant="outline"
+                    size="sm"
+                    className="h-8 gap-1.5 rounded-lg px-2.5 text-xs"
+                    onClick={() => setExpiryOpen(true)}
+                    aria-label={t("到期查询")}
+                  >
+                    <CalendarClock className="size-4" />
+                    {t("到期查询")}
+                  </Button>
+                </TooltipTrigger>
+                <TooltipContent side="top">{t("按截止日期汇总各账号到期积分")}</TooltipContent>
+              </Tooltip>
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <Button
+                    variant="outline"
                     size="icon"
                     className="size-8 rounded-lg"
                     onClick={toggleCompact}
@@ -897,6 +920,7 @@ export default function AccountsPage() {
                 account={a}
                 compact={compact}
                 onDelete={onDelete}
+                onShowInfo={setInfoTarget}
                 onSwitch={setSwitchAccount}
                 onSetGroup={onSetGroup}
                 onCheckin={onCheckin}
@@ -927,6 +951,26 @@ export default function AccountsPage() {
         </TabsContent>
       </Tabs>
 
+      <AccountInfoDialog
+        open={infoTarget !== null}
+        onOpenChange={(o) => {
+          if (!o) setInfoTarget(null);
+        }}
+        account={infoTarget}
+        onSaved={() => {
+          void fetchAll();
+        }}
+      />
+      <CreditExpiryDialog
+        open={expiryOpen}
+        onOpenChange={setExpiryOpen}
+        accounts={editionAccounts}
+        creditMap={creditMap}
+        creditLoadingMap={creditLoadingMap}
+        creditUpdatedAtMap={creditUpdatedAtMap}
+        refreshingCredits={refreshingCredits}
+        onRefreshCredits={() => void onRefreshCredits()}
+      />
       <OAuthLoginDialog open={oauthOpen} onOpenChange={setOauthOpen} edition={editionTab} />
       <ExportAccountsDialog
         open={exportOpen}
@@ -997,7 +1041,7 @@ export default function AccountsPage() {
           <DialogHeader>
             <DialogTitle>{t("删除账号")}</DialogTitle>
             <DialogDescription>
-              确定删除账号「{deleteTarget?.nickname || deleteTarget?.email || deleteTarget?.id}」？
+              确定删除账号「{deleteTarget ? displayName(deleteTarget) : ""}」？
               此操作不可撤销。
             </DialogDescription>
           </DialogHeader>

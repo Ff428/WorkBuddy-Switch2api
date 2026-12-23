@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 
-use crate::modules::account::{build_auth_headers, get_str, is_envelope, load_accounts, retain_plaintext_credentials, sync_credentials_encrypted, upsert_account};
+use crate::modules::account::{build_auth_headers, desktop_credentials_for_switch, get_str, is_envelope, load_accounts, retain_plaintext_credentials, secret_value, sync_credentials_encrypted, upsert_account};
 use crate::modules::config::{
     http_request, load_checkin_config, norm_ts, now_ms, RunFlagGuard,
 };
@@ -261,12 +261,12 @@ fn explicit_revocation(resp: &Value) -> Option<&'static str> {
 /// 触发条件在代码里是常态：反代取号、签到、旅行、积分、保活、手动刷新各自直接调
 /// [`refresh_account_token`]，一次启动就有四条后台链路并发跑全量账号；
 /// 谁的 access token 过期了，就会被同时刷两次。
-fn refresh_lock(uid: &str) -> Arc<tokio::sync::Mutex<()>> {
+pub(crate) fn credential_lock(edition: Edition, uid: &str) -> Arc<tokio::sync::Mutex<()>> {
     static LOCKS: OnceLock<StdMutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> = OnceLock::new();
     let map = LOCKS.get_or_init(|| StdMutex::new(HashMap::new()));
     let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
     guard
-        .entry(uid.to_string())
+        .entry(format!("{}:{}", edition.key(), uid.trim()))
         .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
         .clone()
 }
@@ -278,19 +278,11 @@ fn has_encrypted_credentials(account: &Value) -> bool {
     is_envelope(account, "refresh_token") || is_envelope(account, "access_token")
 }
 
-/// 信封账号的自愈 + 标记（内存实现，便于单测）。返回是否清除了误标。
-///
-/// v1.6.11 时期被误标的 `needs_relogin` 在这里清掉并落盘 —— 不清的话，
-/// 升级后红标永远挂在卡片上，用户会以为修复没生效。
+/// Mark opaque-only credentials without claiming that a prior refusal has been resolved.
+/// Only a successful authorization/refresh can establish a usable new API generation.
 fn heal_encrypted_account(acc: &mut Value) -> bool {
-    let was_misflagged = acc.get("needs_relogin").and_then(Value::as_bool) == Some(true);
     acc["credentials_encrypted"] = json!(true);
-    if was_misflagged {
-        acc["needs_relogin"] = json!(false);
-        acc["needs_relogin_reason"] = Value::Null;
-        acc["session_revoked"] = json!(false);
-    }
-    was_misflagged
+    false
 }
 
 fn restore_plaintext_from(account: &Value, accounts: &[Value]) -> Value {
@@ -412,8 +404,24 @@ pub async fn refresh_account_token(account: Value) -> Value {
                 let _ = crate::modules::codebuddy_cli::sync_windows_env_for_account(account, previous_access_token);
             }
         },
-        move |account| {
-            reconcile_latest_client_credentials(account, persisted_cn_ide_secret.as_deref())
+        |account| {
+            let secret = if edition_of(account) == Edition::Domestic {
+                crate::modules::vscode_cn_inject::read_codebuddy_cn_secret(None).ok().flatten()
+            } else {
+                None
+            };
+            reconcile_latest_client_credentials(account, secret.as_deref())
+        },
+        |account| {
+            if is_active_client_account(account) {
+                return true;
+            }
+            let secret = if edition_of(account) == Edition::Domestic {
+                crate::modules::vscode_cn_inject::read_codebuddy_cn_secret(None).ok().flatten()
+            } else {
+                None
+            };
+            is_active_codebuddy_cn_account_with(account, secret.as_deref())
         },
     )
     .await
@@ -580,7 +588,7 @@ fn reconcile_latest_client_credentials(
 
 // 隔离 I/O，测试用虚构凭据验证真实刷新流程，不读取账号库或调用官方接口。
 #[cfg(test)]
-async fn refresh_account_token_with<Load, Save, Request, Response, Sync>(
+pub(super) async fn refresh_account_token_with<Load, Save, Request, Response, Sync>(
     account: Value,
     load: Load,
     save: Save,
@@ -594,7 +602,7 @@ where
     Response: std::future::Future<Output = Value>,
     Sync: Fn(&Value, Option<&str>),
 {
-    refresh_account_token_with_reconcile(account, load, save, request, sync, |_| None).await
+    refresh_account_token_with_reconcile(account, load, save, request, sync, |_| None, |_| false).await
 }
 
 /// 组装刷新请求头：基础认证头 + 官方桌面端身份头。
@@ -664,13 +672,21 @@ fn refresh_headers(
     headers
 }
 
-async fn refresh_account_token_with_reconcile<Load, Save, Request, Response, Sync, Reconcile>(
+fn desktop_snapshot_blocks_refresh(account: &Value) -> bool {
+    desktop_credentials_for_switch(account).is_some_and(|desktop| {
+        is_envelope(&desktop, "access_token") || is_envelope(&desktop, "refresh_token")
+            || secret_value(&desktop, "refresh_token") != secret_value(account, "refresh_token")
+    })
+}
+
+async fn refresh_account_token_with_reconcile<Load, Save, Request, Response, Sync, Reconcile, Defer>(
     mut account: Value,
     load: Load,
     save: Save,
     request: Request,
     sync: Sync,
     reconcile: Reconcile,
+    defer: Defer,
 ) -> Value
 where
     Load: Fn() -> Vec<Value>,
@@ -679,6 +695,7 @@ where
     Response: std::future::Future<Output = Value>,
     Sync: Fn(&Value, Option<&str>),
     Reconcile: Fn(&Value) -> Option<Value>,
+    Defer: Fn(&Value) -> bool,
 {
     let uid = account
         .get("uid")
@@ -686,11 +703,11 @@ where
         .unwrap_or("")
         .to_string();
     // 同账号刷新串行化：并发提交同一个 refresh token 会被上游判成重放，
-    // 吊销整个 token 家族（详见 [`refresh_lock`] 的取证）。
+    // 吊销整个 token 家族（详见 [`credential_lock`] 的取证）。
     let _guard = if uid.is_empty() {
         None
     } else {
-        Some(refresh_lock(&format!("{}:{uid}", edition_of(&account).key())).lock_owned().await)
+        Some(credential_lock(edition_of(&account), &uid).lock_owned().await)
     };
 
     // 进锁后**以磁盘为准**：等锁这段时间里，别的链路可能已经把 RT 轮换掉了。
@@ -701,6 +718,18 @@ where
             .find(|a| a.get("uid").and_then(Value::as_str) == Some(uid.as_str())
                 && edition_of(a) == edition_of(&account))
         {
+            // A same-pair desktop rotation can arrive without changing the API pair.
+            // Observe it under the credential lock before reconciliation or any request.
+            if secret_value(&disk, "access_token") == secret_value(&account, "access_token")
+                && secret_value(&disk, "refresh_token") == secret_value(&account, "refresh_token")
+            {
+                if let Some(snapshot) = disk.get("desktop_credentials") {
+                    account["desktop_credentials"] = snapshot.clone();
+                }
+            }
+            if desktop_snapshot_blocks_refresh(&disk) {
+                return disk;
+            }
             let disk_rt = disk
                 .get("refresh_token")
                 .and_then(Value::as_str)
@@ -748,6 +777,13 @@ where
     }
 
     account = restore_plaintext_from(&account, &load());
+    if desktop_snapshot_blocks_refresh(&account) {
+        return account;
+    }
+    // 等锁期间可能已切入客户端；以最新凭据重新检查归属，不轮换客户端正在使用的 RT。
+    if defer(&account) {
+        return account;
+    }
     if account.get("needs_relogin").and_then(Value::as_bool) == Some(true) {
         return account;
     }
@@ -1069,9 +1105,7 @@ pub async fn run_keepalive_cycle() -> Value {
         // 信封账号会被打上 needs_relogin 并落盘，用户看到的是「刚导进来就坏了」。
         // （v1.6.11 只给 refresh_account_token 加了这道防护，保活这条独立路径漏了。）
         //
-        // 自愈：v1.6.11 时期被误标的 needs_relogin 在这里清掉并落盘。
-        // 不清的话，升级后红标永远挂在卡片上 —— 用户会以为修复没生效。
-        // `credentials_encrypted` 同时落盘，前端据此显示中性徽标而不是红色警告。
+        // 仅标记密文能力限制；本地快照不能证明旧的登录失败或吊销状态已恢复。
         if get_str(&acc, "refresh_token").is_none() && has_encrypted_credentials(&acc) {
             let healed = heal_encrypted_account(&mut acc);
             let _ = upsert_account(&acc);
@@ -1172,6 +1206,75 @@ mod tests {
             }),
             Some(&secret),
         ));
+    }
+
+    #[tokio::test]
+    async fn bound_desktop_snapshot_blocks_old_api_refresh_without_side_effects() {
+        for (desktop_at, desktop_rt) in [
+            (json!({"$wbEncrypted":1,"envelope":"synthetic"}), json!("api-r")),
+            (json!("desktop-a"), json!("rotated-desktop-r")),
+            (json!("desktop-a"), json!({"$wbEncrypted":1,"envelope":"synthetic"})),
+        ] {
+            let stale = json!({"uid":"bound-snapshot-user", "edition":"international", "access_token":"api-a", "refresh_token":"api-r"});
+            let mut disk = stale.clone();
+            disk["desktop_credentials"] = json!({
+                "uid":"bound-snapshot-user", "edition":"international",
+                "access_token":desktop_at, "refresh_token":desktop_rt,
+                "api_access_token":"api-a", "api_refresh_token":"api-r"
+            });
+            let result = refresh_account_token_with_reconcile(
+                stale, || vec![disk.clone()],
+                |_: &Value| panic!("bound snapshot must not persist a refresh verdict"),
+                |_: String, _: HashMap<String, String>| async { panic!("must not submit the old API RT") },
+                |_: &Value, _: Option<&str>| panic!("must not sync API credentials"),
+                |_: &Value| panic!("must not reconcile desktop credentials into API pair"),
+                |_: &Value| false,
+            ).await;
+            assert_eq!(result, disk);
+            assert_eq!(get_str(&result, "access_token").as_deref(), Some("api-a"));
+        }
+    }
+
+    #[tokio::test]
+    async fn changed_api_pair_is_not_blocked_by_old_desktop_snapshot() {
+        let account = json!({
+            "uid":"new-snapshot-pair-user", "edition":"international",
+            "access_token":"new-api-a", "refresh_token":"new-api-r", "expiresAt":1,
+            "credentials_encrypted":false,
+            "desktop_credentials":{
+                "uid":"new-snapshot-pair-user", "edition":"international",
+                "access_token":{"$wbEncrypted":1}, "refresh_token":{"$wbEncrypted":1},
+                "api_access_token":"old-api-a", "api_refresh_token":"old-api-r"
+            }
+        });
+        let requests = std::cell::Cell::new(0);
+        let result = refresh_account_token_with(
+            account.clone(), || vec![account.clone()],
+            |_: &Value| panic!("transient response must not save"),
+            |_: String, _: HashMap<String, String>| {
+                requests.set(requests.get() + 1);
+                async { json!({"code":-1,"message":"offline test transport failure"}) }
+            },
+            |_: &Value, _: Option<&str>| panic!("transient response must not sync"),
+        ).await;
+        assert_eq!(requests.get(), 1);
+        assert_eq!(result, account);
+    }
+
+    #[test]
+    fn encrypted_healing_does_not_clear_real_credential_refusals() {
+        for (revoked, failure) in [(true, "revoked"), (false, "invalid_grant")] {
+            let mut account = json!({
+                "access_token":{"$wbEncrypted":1}, "refresh_token":{"$wbEncrypted":1},
+                "needs_relogin":true, "needs_relogin_reason":"explicit upstream credential refusal",
+                "session_revoked":revoked, "refresh_failure":failure
+            });
+            assert!(!heal_encrypted_account(&mut account));
+            assert_eq!(account["needs_relogin"], true);
+            assert_eq!(account["session_revoked"], revoked);
+            assert_eq!(account["refresh_failure"], failure);
+            assert_eq!(account["needs_relogin_reason"], "explicit upstream credential refusal");
+        }
     }
 
     /// 刷新链路必须带官方桌面端身份头，否则上游会在刷新后吊销整个会话。
@@ -1800,11 +1903,9 @@ mod tests {
         })));
     }
 
-    /// 🔴 信封账号被 v1.6.11 误标 needs_relogin 后，自愈必须清掉红标并落
-    /// `credentials_encrypted` —— 否则升级后用户看到的还是「需重新登录」，
-    /// 会以为修复没生效（群友 issue 里「怎么重新登录都治不好」正是这个）。
+    /// An opaque envelope cannot establish whether even a historical relogin verdict is obsolete.
     #[test]
-    fn heal_encrypted_account_clears_misflagged_relogin() {
+    fn heal_encrypted_account_preserves_historical_relogin_without_authorization() {
         let mut acc = json!({
             "id": "a1",
             "uid": "u1",
@@ -1813,11 +1914,11 @@ mod tests {
             "needs_relogin_reason": "缺少 refresh token，无法保活，需重新登录",
         });
 
-        assert!(heal_encrypted_account(&mut acc));
+        assert!(!heal_encrypted_account(&mut acc));
 
         assert_eq!(acc["credentials_encrypted"], json!(true));
-        assert_eq!(acc["needs_relogin"], json!(false));
-        assert!(acc["needs_relogin_reason"].is_null());
+        assert_eq!(acc["needs_relogin"], json!(true));
+        assert_eq!(acc["needs_relogin_reason"], "缺少 refresh token，无法保活，需重新登录");
     }
 
     /// 没被误标过的信封账号只落密文标记，不得凭空生出 needs_relogin。
@@ -1958,6 +2059,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn waiting_refresh_defers_account_activated_by_switch() {
+        let initial = json!({
+            "id": "waiting-switch", "uid": "waiting-switch-user", "edition": "international",
+            "access_token": "old-access", "refresh_token": "old-refresh",
+            "credentials_encrypted": false,
+        });
+        let active = std::cell::Cell::new(false);
+        let requests = std::cell::Cell::new(0);
+        let switching = credential_lock(Edition::International, "waiting-switch-user")
+            .try_lock_owned().unwrap();
+        let refresh = refresh_account_token_with_reconcile(
+            initial.clone(),
+            || vec![initial.clone()],
+            |_| panic!("deferred refresh must not mutate the store"),
+            |_, _| {
+                requests.set(requests.get() + 1);
+                async { json!({"error": "mock network unavailable"}) }
+            },
+            |_, _| {},
+            |_| None,
+            |_| active.get(),
+        );
+        tokio::pin!(refresh);
+        assert!(futures::poll!(refresh.as_mut()).is_pending());
+        active.set(true);
+        drop(switching);
+        let result = refresh.await;
+        assert_eq!(requests.get(), 0, "refresh must recheck ownership after waiting for switch");
+        assert_eq!(result, initial);
+    }
+
+    #[tokio::test]
     async fn reconciled_client_generation_skips_network_refresh() {
         let initial = json!({
             "id": "reconcile-test",
@@ -1988,6 +2121,7 @@ mod tests {
             },
             |_: &Value, _: Option<&str>| {},
             |_: &Value| Some(reconciled.clone()),
+            |_| false,
         )
         .await;
         assert_eq!(result["access_token"], "client-access");

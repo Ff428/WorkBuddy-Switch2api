@@ -54,6 +54,7 @@ import type {
 import { EDITIONS } from "./types";
 import { DEMO_UNAVAILABLE_MESSAGE, demoModeEnabled } from "./demo-mode";
 import { screenshotDemoResponse } from "./screenshot-demo";
+import { updateCheckProxyArg } from "./update";
 
 /**
  * 双通道适配层：
@@ -176,6 +177,7 @@ const ROUTES: Record<string, Route> = {
   switch_codebuddy_cn_ide_account: { method: "POST", path: "/api/codebuddy-cn-ide/switch" },
   detect_codebuddy_cn_ide_account: { method: "POST", path: "/api/codebuddy-cn-ide/detect" },
   delete_account: { method: "POST", path: "/api/delete" },
+  update_account_display: { method: "POST", path: "/api/update-account-display" },
   oauth_start: { method: "POST", path: "/api/oauth/start" },
   oauth_status: { method: "POST", path: "/api/oauth/status" },
   import_local: { method: "POST", path: "/api/import-local" },
@@ -762,6 +764,17 @@ export function setAccountGroup(
   return call("set_account_group", { accountId, group });
 }
 
+/**
+ * 更新账号本地展示字段（备注 / 自填手机号 / 显示选择）。
+ * patch 只传需要改的项：`note`（字符串或 null 清空）、`phoneNote`（字符串或 null 清空）、`displayField`。
+ */
+export function updateAccountDisplay(
+  accountId: string,
+  patch: { note?: string | null; phoneNote?: string | null; displayField?: "note" | "phone" | "nickname" },
+): Promise<{ ok: boolean; account: AccountMeta }> {
+  return call("update_account_display", { accountId, patch });
+}
+
 export async function getTravelStatus(accountId: string): Promise<TravelStatus> {
   if (demoModeEnabled) {
     return screenshotDemoResponse("get_travel_status", { accountId }) as TravelStatus;
@@ -839,7 +852,7 @@ export function saveGithubConfig(config: GithubConfig): Promise<GithubConfig> {
 }
 
 export function checkUpdate(proxy?: string, force?: boolean): Promise<UpdateInfo> {
-  return call("check_update", { proxy: proxy?.trim() || null, force: force ?? false });
+  return call("check_update", { proxy: updateCheckProxyArg(proxy), force: force ?? false });
 }
 
 export function relaunchApp(): Promise<void> {
