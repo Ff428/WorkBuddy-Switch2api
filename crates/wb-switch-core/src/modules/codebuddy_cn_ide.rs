@@ -28,8 +28,10 @@ use crate::modules::vscode_cn_inject::{
 const STATE_FILE: &str = "codebuddy_cn_ide.json";
 #[cfg(target_os = "macos")]
 const MACOS_BUNDLE_ID: &str = "com.tencent.codebuddycn";
+/// macOS bundle 名称。5.1.0 起官方把 App 改名为 `WorkBuddy Code CN.app`，
+/// bundle id 仍是 `com.tencent.codebuddycn`；旧名称保留兜底。
 #[cfg(target_os = "macos")]
-const MACOS_APP_NAME: &str = "CodeBuddy CN.app";
+const MACOS_APP_NAMES: [&str; 2] = ["WorkBuddy Code CN.app", "CodeBuddy CN.app"];
 
 fn state_path() -> PathBuf {
     store_dir().join(STATE_FILE)
@@ -263,17 +265,22 @@ fn persist_cn_app_cache(path: &Path) {
 
 #[cfg(target_os = "macos")]
 fn macos_cn_app_candidates(home: &Path) -> Vec<PathBuf> {
-    vec![
-        PathBuf::from("/Applications").join(MACOS_APP_NAME),
-        home.join("Applications").join(MACOS_APP_NAME),
-    ]
+    let mut out = Vec::new();
+    for name in MACOS_APP_NAMES {
+        out.push(PathBuf::from("/Applications").join(name));
+        out.push(home.join("Applications").join(name));
+    }
+    out
 }
 
 #[cfg(target_os = "macos")]
 fn macos_cn_main_patterns(resolved_app: Option<&Path>) -> Vec<String> {
     match resolved_app {
         Some(app) => vec![format!("{}/Contents/MacOS", app.display())],
-        None => vec!["CodeBuddy CN.app/Contents/MacOS".to_string()],
+        None => MACOS_APP_NAMES
+            .iter()
+            .map(|name| format!("{name}/Contents/MacOS"))
+            .collect(),
     }
 }
 
@@ -281,7 +288,10 @@ fn macos_cn_main_patterns(resolved_app: Option<&Path>) -> Vec<String> {
 fn macos_cn_bundle_patterns(resolved_app: Option<&Path>) -> Vec<String> {
     match resolved_app {
         Some(app) => vec![app.display().to_string()],
-        None => vec!["CodeBuddy CN.app".to_string()],
+        None => MACOS_APP_NAMES
+            .iter()
+            .map(|name| name.to_string())
+            .collect(),
     }
 }
 
@@ -868,7 +878,7 @@ fn validate_macos_cn_startup(app: &Path) -> Result<(), String> {
 #[cfg(target_os = "macos")]
 fn launch_codebuddy_cn_macos() -> Result<(), String> {
     let app = macos_cn_app_path_resolved().ok_or_else(|| {
-        "未找到 CodeBuddy CN 应用（尝试路径: /Applications/CodeBuddy CN.app）。请先手动打开一次 CodeBuddy CN 后重试。".to_string()
+        "未找到 CodeBuddy CN 应用（尝试路径: /Applications/WorkBuddy Code CN.app、/Applications/CodeBuddy CN.app）。请先手动打开一次客户端后重试。".to_string()
     })?;
     if !process::is_app_bundle(&app) {
         return Err(format!(
@@ -988,6 +998,48 @@ pub fn status() -> Value {
     })
 }
 
+/// 账号在本机凭据锁里的身份：优先 uid，缺 uid 时退回 id（与后台刷新同一规则）。
+fn credential_identity(acc: &Value) -> String {
+    get_str(acc, "uid")
+        .filter(|uid| !uid.is_empty())
+        .or_else(|| get_str(acc, "id"))
+        .unwrap_or_default()
+}
+
+/// 拿到该账号的凭据锁，或立刻失败。IDE 切号会改掉 IDE 手里的 RT，
+/// 必须和后台刷新互斥，否则刷新轮换后 IDE 仍用旧 RT，触发上游重用检测。
+fn try_credential_guard(
+    identity: &str,
+) -> Result<Option<tokio::sync::OwnedMutexGuard<()>>, String> {
+    if identity.is_empty() {
+        return Ok(None);
+    }
+    crate::modules::refresh::credential_lock(Edition::Domestic, identity)
+        .try_lock_owned()
+        .map(Some)
+        .map_err(|_| {
+            "该账号正在刷新凭据，请稍后重试切换（本次未修改 IDE 登录态）".to_string()
+        })
+}
+
+/// IDE 里当前持久化的会话属于哪个账号（uid）。
+fn persisted_session_identity() -> String {
+    let Ok(Some(secret)) = read_codebuddy_cn_secret(None) else {
+        return String::new();
+    };
+    let Ok(parsed) = serde_json::from_str::<Value>(&secret) else {
+        return String::new();
+    };
+    parsed
+        .get("account")
+        .and_then(|account| account.get("uid"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|uid| !uid.is_empty())
+        .unwrap_or_default()
+        .to_string()
+}
+
 /// 切换 CodeBuddy CN IDE 账号：关进程 → 注入 secret → 启动。
 pub fn switch_account(account_id: &str, restart: bool) -> Result<Value, String> {
     let acc =
@@ -1006,6 +1058,23 @@ pub fn switch_account(account_id: &str, restart: bool) -> Result<Value, String> 
     if token.is_empty() {
         return Err("账号 access_token 为空".to_string());
     }
+    // refresh token 是信封时 `build_session_json` 只能写空串：注入出去的是一个
+    // 无法刷新的残缺登录态，不如明确拒绝。
+    if is_envelope(&acc, "refresh_token") {
+        return Err(
+            "该账号 refresh token 为加密存储，无法注入 CodeBuddy CN；请重新登录后再试".to_string(),
+        );
+    }
+
+    // 与后台刷新互斥：刷新轮换 RT 后 IDE 还握着旧值，会被上游判成重用。
+    let identity = credential_identity(&acc);
+    let _target_guard = try_credential_guard(&identity)?;
+    let outgoing_identity = persisted_session_identity();
+    let _outgoing_guard = if outgoing_identity.is_empty() || outgoing_identity == identity {
+        None
+    } else {
+        try_credential_guard(&outgoing_identity)?
+    };
 
     let data_dir = codebuddy_cn_data_dir()
         .ok_or_else(|| "无法定位 CodeBuddy CN 数据目录".to_string())?;
@@ -1206,21 +1275,29 @@ mod tests {
     fn macos_cn_pattern_fallback_does_not_match_international_codebuddy() {
         assert_eq!(
             macos_cn_main_patterns(None),
-            vec!["CodeBuddy CN.app/Contents/MacOS".to_string()]
+            vec![
+                "WorkBuddy Code CN.app/Contents/MacOS".to_string(),
+                "CodeBuddy CN.app/Contents/MacOS".to_string(),
+            ]
         );
         assert_eq!(
             macos_cn_bundle_patterns(None),
-            vec!["CodeBuddy CN.app".to_string()]
+            vec![
+                "WorkBuddy Code CN.app".to_string(),
+                "CodeBuddy CN.app".to_string(),
+            ]
         );
         assert_eq!(
-            macos_cn_main_patterns(Some(Path::new("/Applications/CodeBuddy CN.app"))),
-            vec!["/Applications/CodeBuddy CN.app/Contents/MacOS".to_string()]
+            macos_cn_main_patterns(Some(Path::new("/Applications/WorkBuddy Code CN.app"))),
+            vec!["/Applications/WorkBuddy Code CN.app/Contents/MacOS".to_string()]
         );
         let cands = macos_cn_app_candidates(Path::new("/Users/tester"));
         let s: Vec<String> = cands.iter().map(|p| p.to_string_lossy().into_owned()).collect();
         assert_eq!(
             s,
             vec![
+                "/Applications/WorkBuddy Code CN.app".to_string(),
+                "/Users/tester/Applications/WorkBuddy Code CN.app".to_string(),
                 "/Applications/CodeBuddy CN.app".to_string(),
                 "/Users/tester/Applications/CodeBuddy CN.app".to_string(),
             ]
