@@ -875,8 +875,10 @@ async fn api_refresh_token(Json(body): Json<Value>) -> Response {
         return json_err("账号不存在".to_string(), StatusCode::BAD_REQUEST);
     };
     // 与桌面端一致：只向页面返回展示信息，不返回账号库原始记录或本机快照。
-    let fresh = refresh::refresh_account_token(acc).await;
-    json_ok(account::account_meta(&fresh))
+    match refresh::refresh_account_meta(acc).await {
+        Ok(meta) => json_ok(meta),
+        Err(error) => json_err(error, StatusCode::INTERNAL_SERVER_ERROR),
+    }
 }
 
 // ---------------------------------------------------------------------------
