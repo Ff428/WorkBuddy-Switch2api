@@ -19,6 +19,8 @@ export const cachePlan = (patch = {}) => ({ supported: true, platformNote: null,
 export const backup = { path: "C:/home/.workbuddy.moved-1", name: ".workbuddy.moved-1", files: 2, bytes: 10, sizeText: "10 B" };
 export const cacheVerify = (patch = {}) => ({ dirs: cachePlan().dirs, blocking: [], warnings: [], backups: [backup], ...patch });
 export const guardStatus = (patch = {}) => ({ supported: true, platformNote: null, disabled: false, envName: "WORKBUDDY_UPDATE_URL", envValue: null, blackhole: "http://127.0.0.1:1", cacheDirs: ["C:/cache"], cacheFiles: [], cacheBytes: 0, cacheText: "0 B", cacheActive: false, cacheFrozen: false, installs: [], installsNeedingPatch: 0, running: [], ...patch });
+export const guardInstall = (startupUpdate) => ({ dir: "C:/WorkBuddy", edition: "domestic", label: "国内版", dataDirName: ".workbuddy", endpoint: null, isOversea: false, version: "1", exes: ["WorkBuddy.exe"], startupUpdate, userFlag: null, warning: null });
+export const guardResult = (status, patch = {}) => ({ ok: true, status, quarantined: [], freed: 0, freedText: "0 B", patched: [], patchErrors: [], ...patch });
 
 export async function loadMaintenance(t, { api: overrides = {}, desktop = false } = {}) {
   const originalWindow = Object.getOwnPropertyDescriptor(globalThis, "window");
@@ -38,7 +40,7 @@ export async function loadMaintenance(t, { api: overrides = {}, desktop = false 
     `],
     ["maintenance:api", `
       export const api = {}; export const asError = (error) => String(error?.message ?? error); export const isDemoMode = () => false; export const isDesktop = () => Boolean(globalThis.window?.__TAURI_INTERNALS__); export const isWebui = () => !isDesktop();
-      ${["cacheMovePlan", "cacheMoveVerify", "cacheMoveRun", "cacheMoveRollback", "cacheMoveCleanup", "cacheMoveOpen", "updateGuardStatus", "updateGuardSet", "updateGuardCleanCache", "getAutoCheckinConfig", "getCheckinLogs", "saveAutoCheckinConfig", "checkinAll", "getAutoRotateConfig", "getRotateStatus", "getRotateLogs", "saveAutoRotateConfig", "runRotate", "getGithubConfig", "saveGithubConfig", "checkUpdate", "getLaunchAtLoginEnabled", "setLaunchAtLoginEnabled"].map((key) => `export const ${key} = (...args) => api.${key}(...args);`).join("\n")}
+      ${["cacheMovePlan", "cacheMoveVerify", "cacheMoveRun", "cacheMoveRollback", "cacheMoveCleanup", "cacheMoveOpen", "updateGuardStatus", "updateGuardSet", "updateGuardClearCache", "updateGuardSetFrozen", "getAutoCheckinConfig", "getCheckinLogs", "saveAutoCheckinConfig", "checkinAll", "getAutoRotateConfig", "getRotateStatus", "getRotateLogs", "saveAutoRotateConfig", "runRotate", "getGithubConfig", "saveGithubConfig", "checkUpdate", "getLaunchAtLoginEnabled", "setLaunchAtLoginEnabled"].map((key) => `export const ${key} = (...args) => api.${key}(...args);`).join("\n")}
     `],
     ["maintenance:toast", "export const toast = { success() {}, error() {}, warning() {} };"],
     ["maintenance:events", "export const events = {}; export const listen = (...args) => events.listen(...args);"],
@@ -47,6 +49,7 @@ export async function loadMaintenance(t, { api: overrides = {}, desktop = false 
     ["maintenance:utils", "export const cn = (...values) => values.filter(Boolean).join(' '); export const formatDate = (v) => String(v); export const formatDateTime = (v) => String(v);"],
     ["maintenance:i18n", `const labels = { 'settings.saved': '已保存', 'settings.checkin.saveConfig': '保存', 'settings.checkin.checkAll': '立即签到', 'settings.rotate.checkNow': '立即检查并切换', 'settings.update.saveProxy': '保存' }; export const t = (text, values = {}) => (labels[text] ?? text).replace(/\\{(\\w+)\\}/g, (all, key) => String(values[key] ?? all)); export const useLang = () => 'zh'; export const setLang = () => {}; export const LANGS = [];`],
     ["maintenance:theme", "export const getThemePreference = () => 'system'; export const setThemePreference = () => {}; export const subscribeTheme = () => () => {};"],
+    ["maintenance:display", "export const displayName = (a) => a.note || a.email || a.nickname || a.uid || a.id || ''; export const accountIdentity = (a) => a.email || a.uid || a.id || '';"],
     ["maintenance:update", "export const GITHUB_RELEASE_URL = 'https://example.test/releases'; export const GITHUB_REPOSITORY_URL = 'https://example.test'; export const openReleaseUrl = () => {};"],
     ["maintenance:store", `export const accountStore = { accounts: [], demoMode: false, switching: false, fetchAllCalls: 0, async fetchAll() { this.fetchAllCalls++; } }; export const useAccountsStore = Object.assign((selector) => selector(accountStore), { getState: () => accountStore });`],
   ]);
@@ -62,7 +65,7 @@ export async function loadMaintenance(t, { api: overrides = {}, desktop = false 
         if (!/\/src\/pages\/(SettingsPage|CacheMovePage|UpdateGuardPage)\.tsx$/.test(filename)) return;
         const parsed = ts.createSourceFile(filename, code, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
         const edits = [];
-        const boundaries = { react: "react", sonner: "toast", "react-router-dom": "router", "@tauri-apps/api/event": "events", "@/lib/api": "api", "@/lib/utils": "utils", "@/lib/i18n": "i18n", "@/lib/theme": "theme", "@/lib/update": "update", "@/stores/accounts": "store" };
+        const boundaries = { react: "react", sonner: "toast", "react-router-dom": "router", "@tauri-apps/api/event": "events", "@/lib/api": "api", "@/lib/utils": "utils", "@/lib/i18n": "i18n", "@/lib/theme": "theme", "@/lib/update": "update", "@/lib/account-display": "display", "@/stores/accounts": "store" };
         for (const node of parsed.statements) {
           if (!ts.isImportDeclaration(node) || node.importClause?.isTypeOnly) continue;
           const specifier = node.moduleSpecifier.text;
@@ -89,8 +92,9 @@ export async function loadMaintenance(t, { api: overrides = {}, desktop = false 
     cacheMoveRollback: async () => ({ ok: true, restored: [], logs: [] }),
     cacheMoveCleanup: async () => ({ ok: true, removed: [], logs: [] }), cacheMoveOpen: async () => {},
     updateGuardStatus: async () => guardStatus(),
-    updateGuardSet: async () => ({ ok: true, status: guardStatus(), quarantined: [], freed: 0, freedText: "0 B" }),
-    updateGuardCleanCache: async () => ({ ok: true, status: guardStatus(), quarantined: [], freed: 0, freedText: "0 B" }),
+    updateGuardSet: async () => guardResult(guardStatus()),
+    updateGuardClearCache: async () => guardResult(guardStatus()),
+    updateGuardSetFrozen: async (cacheFrozen) => guardResult(guardStatus({ cacheFrozen })),
     getAutoCheckinConfig: async () => checkinConfig(), getCheckinLogs: async () => ({ logs: [] }),
     saveAutoCheckinConfig: async (cfg) => cfg, checkinAll: async () => ({ accounts: [] }),
     getAutoRotateConfig: async () => rotateConfig(), getRotateStatus: async () => ({ config: rotateConfig(), cliConfigured: true }), getRotateLogs: async () => ({ logs: [] }),
@@ -106,7 +110,7 @@ export async function loadMaintenance(t, { api: overrides = {}, desktop = false 
   return { ...module, toasts, mount(Component) {
     const driver = module.createHookDriver(Component);
     let unmounted = false;
-    const wrapper = { render() { const tree = driver.render(); driver.commit(); return tree; }, unmount() { if (!unmounted) driver.unmount(); unmounted = true; } };
+    const wrapper = { render() { const tree = driver.render(); driver.commit(); return tree; }, replayEffects: driver.replayEffects, unmount() { if (!unmounted) driver.unmount(); unmounted = true; } };
     t.after(() => wrapper.unmount());
     return wrapper;
   } };

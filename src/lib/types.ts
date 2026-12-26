@@ -93,6 +93,12 @@ export interface AppStatus {
   currentInternational: CurrentAccount | null;
   appPath: string;
   version: string;
+  rateLimits?: RateLimitEntry[];
+}
+
+export interface RateLimitEntry {
+  model: string;
+  resetAt: number;
 }
 
 export interface OAuthStartResult {
@@ -294,11 +300,37 @@ export interface ProxyStatus {
 
 /** 「获取模型ID」的结果：客户端 model 字段该填什么。 */
 /** 一档（国内版 / 国际版）的模型列表。两版的模型不一样，所以分开看。 */
+export interface ProxyModelMeta {
+  id?: string;
+  name?: string;
+  alias_of?: string;
+  /** 上游 /v3/config 的权威计费字段，例如 "x0.00" / "x0.03"。 */
+  credits?: string;
+  /** 按官方折扣系数估算的展示倍率（如 "x0.40"），仅供展示、非实际扣费价；无数值折扣时与 credits 相同。 */
+  effective_credits?: string;
+  /** 存在官方数值折扣、可给出估算倍率时为 "official"；纯文案活动不设此值。 */
+  effective_source?: "official";
+  /** 当前生效促销的官方徽标与文案（仅供悬停说明，不参与折算）。 */
+  promotion_label?: string;
+  promotion_hint?: string;
+  /** 当前生效促销是否自带数值折扣；false 表示只有文案、无法估算，实际扣费以官方为准。 */
+  promotion_numeric?: boolean;
+  /** credits == "x0.00" 时为 true；仅作展示标记，不影响转发与计费。 */
+  free?: boolean;
+  context_length?: number;
+  max_output_tokens?: number;
+  supports_images?: boolean;
+  supports_tool_call?: boolean;
+  supports_reasoning?: boolean;
+}
+
 export interface ProxyModelsEdition {
   /** "domestic" | "international" */
   edition: string;
   label: string;
   models: string[];
+  /** 模型能力/计费元数据（可选，老后端不返回时按空处理）。 */
+  modelsMeta?: Record<string, ProxyModelMeta>;
   source: string;
   sourceUrl: string;
   /** 这一档没拉到时的原因；拉到则为 null。 */

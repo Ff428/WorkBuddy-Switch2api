@@ -13,8 +13,8 @@ use wb_switch_core::modules::{
     account, auth_file, cache_move, checkin, client_ctl, codebuddy_cli, codebuddy_cn_ide,
     credit_usage, credits,
     edition::{edition_of, parse_lenient, Edition}, export_import, oauth,
-    process, proxy, refresh, rotate, session, switch, token_stats, transfer, travel, update,
-    update_guard,
+    process, proxy, rate_limit, refresh, rotate, session, switch, token_stats, transfer, travel,
+    update, update_guard,
 };
 
 #[derive(Serialize)]
@@ -33,6 +33,8 @@ pub struct AppStatus {
     #[serde(rename = "appPath")]
     app_path: String,
     version: String,
+    #[serde(rename = "rateLimits")]
+    rate_limits: Vec<serde_json::Value>,
 }
 
 /// 前端挂载成功后调用一次，告诉 Rust 侧「界面真的起来了」。
@@ -68,6 +70,10 @@ fn build_app_status() -> AppStatus {
             .to_string_lossy()
             .to_string(),
         version: update::APP_VERSION.to_string(),
+        rate_limits: rate_limit::active_limits()
+            .into_iter()
+            .map(|e| json!({ "model": e.model, "resetAt": e.reset_at }))
+            .collect(),
     }
 }
 
@@ -764,24 +770,7 @@ pub fn update_account_display(account_id: String, patch: Value) -> Result<Value,
 /// 设置账号分组："desktop"=桌面端 / "proxy"=反代API / ""=未分组。
 #[tauri::command]
 pub fn set_account_group(account_id: String, group: String) -> Result<Value, String> {
-    let g = group.trim().to_string();
-    if !g.is_empty() && g != "desktop" && g != "proxy" {
-        return Err(format!("未知分组：{g}"));
-    }
-    account::update_accounts(|accounts| {
-        let target = accounts.iter_mut()
-            .find(|a| a.get("id").and_then(Value::as_str) == Some(account_id.as_str()))
-            .ok_or_else(|| "账号不存在".to_string())?;
-        if let Some(obj) = target.as_object_mut() {
-            if g.is_empty() {
-                obj.remove("group");
-            } else {
-                obj.insert("group".to_string(), json!(g));
-            }
-        }
-        Ok(())
-    })?;
-    Ok(json!({ "ok": true, "id": account_id, "group": g }))
+    account::set_account_group(&account_id, &group)
 }
 
 /// 反代用量统计（即使服务没在跑也能读历史数据）。

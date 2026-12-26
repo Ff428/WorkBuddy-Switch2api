@@ -156,6 +156,7 @@ pub fn router() -> Router {
             post(api_codebuddy_cn_ide_detect),
         )
         .route("/api/delete", post(api_delete))
+        .route("/api/set-account-group", post(api_set_account_group))
         .route(
             "/api/update-account-display",
             post(api_update_account_display),
@@ -252,6 +253,10 @@ async fn api_status() -> Response {
         "currentInternational": auth_file::current_account_summary_for(Edition::International),
         "appPath": auth_file::workbuddy_app_path().to_string_lossy(),
         "version": update::APP_VERSION,
+        "rateLimits": wb_switch_core::modules::rate_limit::active_limits()
+            .into_iter()
+            .map(|e| json!({ "model": e.model, "resetAt": e.reset_at }))
+            .collect::<Vec<_>>(),
     }))
 }
 
@@ -330,6 +335,19 @@ async fn api_delete(Json(body): Json<Value>) -> Response {
             json_ok(json!({ "ok": true }))
         }
         Err(e) => json_err(e, StatusCode::BAD_REQUEST),
+    }
+}
+
+async fn api_set_account_group(Json(body): Json<Value>) -> Response {
+    let (Some(id), Some(group)) = (
+        body.get("accountId").and_then(Value::as_str),
+        body.get("group").and_then(Value::as_str),
+    ) else {
+        return json_err("缺少账号 ID 或分组".to_string(), StatusCode::BAD_REQUEST);
+    };
+    match account::set_account_group(id, group) {
+        Ok(result) => json_ok(result),
+        Err(error) => json_err(error, StatusCode::BAD_REQUEST),
     }
 }
 
@@ -856,7 +874,9 @@ async fn api_refresh_token(Json(body): Json<Value>) -> Response {
     let Some(acc) = account::find_account(id) else {
         return json_err("账号不存在".to_string(), StatusCode::BAD_REQUEST);
     };
-    json_ok(refresh::refresh_account_token(acc).await)
+    // 与桌面端一致：只向页面返回展示信息，不返回账号库原始记录或本机快照。
+    let fresh = refresh::refresh_account_token(acc).await;
+    json_ok(account::account_meta(&fresh))
 }
 
 // ---------------------------------------------------------------------------

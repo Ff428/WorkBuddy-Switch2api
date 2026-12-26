@@ -16,15 +16,24 @@ static ACCOUNTS_LOCK: Mutex<()> = Mutex::new(());
 const NOTE_MAX_CHARS: usize = 32;
 const PHONE_NOTE_MAX_CHARS: usize = 32;
 
-fn load_accounts_from_path(path: &Path) -> Vec<Value> {
-    if let Ok(text) = std::fs::read_to_string(path) {
-        if let Ok(Value::Array(accounts)) = serde_json::from_str::<Value>(&text) {
-            // 手工编辑过的账号库可能混入非对象元素；放行会让后续所有
-            // `acc["field"]` 取值直接 panic，整条保活/签到循环跟着挂掉。
-            return accounts.into_iter().filter(Value::is_object).collect();
-        }
+fn read_account_rows(path: &Path) -> Result<Vec<Value>, String> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(format!("读取账号库失败：{error}")),
+    };
+    match serde_json::from_str::<Value>(&text) {
+        Ok(Value::Array(accounts)) => Ok(accounts),
+        Ok(_) => Err("账号库应为 JSON 数组".to_string()),
+        Err(error) => Err(format!("账号库 JSON 解析失败：{error}")),
     }
-    vec![]
+}
+
+// 展示可跳过非对象条目，但不能把过滤后的列表用于事务写回。
+fn load_accounts_from_path(path: &Path) -> Vec<Value> {
+    let mut accounts = read_account_rows(path).unwrap_or_default();
+    accounts.retain(Value::is_object);
+    accounts
 }
 
 fn save_accounts_to_path(path: &Path, accounts: &[Value]) -> std::io::Result<()> {
@@ -37,7 +46,10 @@ fn save_accounts_to_path(path: &Path, accounts: &[Value]) -> std::io::Result<()>
 
 fn update_accounts_at_path<T>(path: &Path, update: impl FnOnce(&mut Vec<Value>) -> Result<T, String>) -> Result<T, String> {
     let _guard = ACCOUNTS_LOCK.lock().unwrap_or_else(|error| error.into_inner());
-    let mut accounts = load_accounts_from_path(path);
+    let mut accounts = read_account_rows(path)?;
+    if let Some(index) = accounts.iter().position(|row| !row.is_object()) {
+        return Err(format!("账号库第 {} 项不是账号对象，已取消更新", index + 1));
+    }
     let result = update(&mut accounts)?;
     save_accounts_to_path(path, &accounts).map_err(|error| error.to_string())?;
     Ok(result)
@@ -49,24 +61,61 @@ pub fn update_accounts<T>(update: impl FnOnce(&mut Vec<Value>) -> Result<T, Stri
 }
 
 fn find_account_in(accounts: &[Value], account_id: &str) -> Option<Value> {
-    accounts
-        .iter()
-        .find(|account| {
-            account.get("id").and_then(Value::as_str) == Some(account_id)
-                || account.get("uid").and_then(Value::as_str) == Some(account_id)
-        })
-        .cloned()
+    if account_id.trim().is_empty() {
+        return None;
+    }
+    // 本地 id 是卡片操作的主键。旧版 uid 只在唯一命中时回退，不能跨版本猜账号。
+    for key in ["id", "uid"] {
+        let mut matches = accounts.iter().filter(|row| {
+            row.get(key).and_then(Value::as_str) == Some(account_id)
+        });
+        if let Some(found) = matches.next() {
+            return matches.next().is_none().then(|| found.clone());
+        }
+    }
+    None
+}
+
+// 修改或删除必须使用唯一的本地 id，不按 uid 回退。
+fn local_account_index(accounts: &[Value], id: &str) -> Result<usize, String> {
+    if id.trim().is_empty() {
+        return Err("缺少账号 ID".to_string());
+    }
+    let mut found = accounts.iter().enumerate().filter(|(_, account)| {
+        account.get("id").and_then(Value::as_str) == Some(id)
+    });
+    let (index, _) = found.next().ok_or("账号不存在")?;
+    if found.next().is_some() {
+        return Err("账号 ID 重复，已取消操作，请核对账号库".to_string());
+    }
+    Ok(index)
 }
 
 fn delete_account_from_path(path: &Path, account_id: &str) -> Result<(), String> {
     update_accounts_at_path(path, |accounts| {
-        let before = accounts.len();
-        accounts.retain(|account| account.get("id").and_then(Value::as_str) != Some(account_id));
-        if accounts.len() == before {
-            return Err("账号不存在".to_string());
-        }
+        let index = local_account_index(accounts, account_id)?;
+        accounts.remove(index);
         Ok(())
     })
+}
+
+fn set_group_in(accounts: &mut [Value], id: &str, group: &str) -> Result<Value, String> {
+    let group = group.trim();
+    if !matches!(group, "" | "desktop" | "proxy") {
+        return Err("未知账号分组".to_string());
+    }
+    let index = local_account_index(accounts, id)?;
+    let target = accounts[index].as_object_mut().ok_or("账号记录无效")?;
+    if group.is_empty() {
+        target.remove("group");
+    } else {
+        target.insert("group".to_string(), json!(group));
+    }
+    Ok(json!({"ok": true, "id": id, "group": group}))
+}
+
+pub fn set_account_group(id: &str, group: &str) -> Result<Value, String> {
+    update_accounts(|accounts| set_group_in(accounts, id, group))
 }
 
 /// 读取账号库；文件缺失或损坏返回空列表。
@@ -536,12 +585,13 @@ pub(crate) fn upsert_account_in(accounts: &mut Vec<Value>, updated: &Value) {
             let mut next = updated.clone();
             retain_plaintext_credentials(&mut next, &accounts[index]);
             retain_bound_desktop_credentials(&mut next, &accounts[index]);
-            // 后台刷新拿的是账号库的旧副本：它带的展示字段可能早于用户刚改的备注，
-            // 因此始终以库内现有值为准，缺失时才保留 updated 自己的值。
+            // 后台请求持有旧副本。保留本地最新编辑、分组清空操作和切换时间。
             if let Some(obj) = next.as_object_mut() {
-                for key in ["phoneNote", "note", "displayField"] {
+                for key in ["phoneNote", "note", "displayField", "group", "lastSwitchedAt"] {
                     if let Some(v) = accounts[index].get(key) {
                         obj.insert(key.to_string(), v.clone());
+                    } else {
+                        obj.remove(key);
                     }
                 }
             }
@@ -1025,6 +1075,53 @@ mod tests {
     }
 
     #[test]
+    fn lookup_prefers_local_ids_and_rejects_ambiguous_legacy_uids() {
+        let rows = vec![
+            json!({"id":"first", "uid":"target", "edition":"international"}),
+            json!({"id":"target", "uid":"shared", "edition":"domestic"}),
+            json!({"id":"other", "uid":"shared", "edition":"international"}),
+        ];
+        assert_eq!(find_account_in(&rows, "target").unwrap()["id"], "target");
+        assert!(find_account_in(&rows, "shared").is_none());
+        assert_eq!(find_account_in(&rows[..1], "target").unwrap()["id"], "first");
+        assert!(find_account_in(&[json!({"uid":""})], "").is_none());
+    }
+
+    #[test]
+    fn background_saves_preserve_edited_or_cleared_group_and_switch_time() {
+        let stale = json!({"id":"a", "uid":"u", "group":"desktop", "lastSwitchedAt":10});
+        let mut rows = vec![json!({"id":"a", "uid":"u", "group":"proxy", "lastSwitchedAt":20})];
+        upsert_account_in(&mut rows, &stale);
+        assert_eq!(rows[0]["group"], "proxy");
+        assert_eq!(rows[0]["lastSwitchedAt"], 20);
+        rows[0].as_object_mut().unwrap().remove("group");
+        upsert_account_in(&mut rows, &stale);
+        assert!(rows[0].get("group").is_none());
+    }
+
+    #[test]
+    fn group_changes_require_a_unique_local_id_and_known_group() {
+        let mut rows = vec![json!({"id":"first", "uid":"target"}), json!({"id":"target", "uid":"u"})];
+        for group in ["desktop", "proxy", ""] {
+            let result = set_group_in(&mut rows, "target", group).unwrap();
+            assert_eq!(result, json!({"ok":true, "id":"target", "group":group}));
+            assert_eq!(get_str(&rows[1], "group").as_deref(), (!group.is_empty()).then_some(group));
+            assert!(rows[0].get("group").is_none());
+        }
+        assert!(set_group_in(&mut rows, "target", "unknown").is_err());
+        assert!(set_group_in(&mut rows, "u", "desktop").is_err());
+        rows.push(json!({"id":"target", "uid":"other"}));
+        let original = rows.clone();
+        assert!(set_group_in(&mut rows, "target", "proxy").is_err());
+        assert!(update_account_display_in(&mut rows, "target", &json!({"note":"a"})).is_err());
+        let path = std::env::temp_dir().join(format!("wb-duplicate-{}.json", uuid::Uuid::new_v4()));
+        save_accounts_to_path(&path, &rows).unwrap();
+        assert!(delete_account_from_path(&path, "target").is_err());
+        assert_eq!(load_accounts_from_path(&path), original);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn malformed_non_object_accounts_are_dropped_on_load() {
         let root =
             std::env::temp_dir().join(format!("wb-accounts-shape-{}", uuid::Uuid::new_v4()));
@@ -1035,6 +1132,54 @@ mod tests {
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0]["id"], "ok");
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    fn assert_update_rejects_store(original: &[u8]) {
+        let path = std::env::temp_dir().join(format!("wb-accounts-invalid-{}.json", uuid::Uuid::new_v4()));
+        std::fs::write(&path, original).unwrap();
+        let mut called = false;
+        let result = update_accounts_at_path(&path, |_| {
+            called = true;
+            Ok(())
+        });
+        let after = std::fs::read(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(after, original, "更新失败时必须保留账号库原始字节");
+        assert!(result.is_err());
+        assert!(!called, "不能将不完整的账号库交给更新闭包");
+    }
+
+    #[test]
+    fn update_rejects_truncated_json() {
+        assert_update_rejects_store(br#"[{"id":"recoverable"}"#);
+    }
+
+    #[test]
+    fn update_rejects_non_array_store() {
+        assert_update_rejects_store(br#"{"id":"recoverable"}"#);
+    }
+
+    #[test]
+    fn update_rejects_invalid_utf8_read_error() {
+        assert_update_rejects_store(b"[\xff]");
+    }
+
+    #[test]
+    fn update_rejects_non_object_rows_without_dropping_them() {
+        assert_update_rejects_store(br#"[{"id":"ok"},null,{"id":"also-ok"}]"#);
+    }
+
+    #[test]
+    fn update_creates_missing_store() {
+        let root = std::env::temp_dir().join(format!("wb-accounts-new-{}", uuid::Uuid::new_v4()));
+        let path = root.join("accounts.json");
+        update_accounts_at_path(&path, |accounts| {
+            accounts.push(json!({"id":"first"}));
+            Ok(())
+        }).unwrap();
+        let saved = load_accounts_from_path(&path);
+        std::fs::remove_dir_all(root).unwrap();
+        assert_eq!(saved, vec![json!({"id":"first"})]);
     }
 
     #[test]
@@ -1576,10 +1721,10 @@ pub fn update_account_display_in(
     account_id: &str,
     patch: &Value,
 ) -> Result<Value, String> {
-    let index = accounts
-        .iter()
-        .position(|a| get_str(a, "id").as_deref() == Some(account_id))
-        .ok_or_else(|| "账号不存在".to_string())?;
+    let index = local_account_index(accounts, account_id)?;
+    if !patch.is_object() {
+        return Err("账号展示字段格式无效".to_string());
+    }
 
     let note_update = match patch.get("note") {
         None => None,
