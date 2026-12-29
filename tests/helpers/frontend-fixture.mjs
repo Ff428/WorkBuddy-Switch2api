@@ -17,7 +17,7 @@ export const settle = () => new Promise((resolve) => setImmediate(resolve));
 
 // Every fixture gets its own Vite module runner, store, hooks and API mocks.
 // No production API module or environment files are loaded.
-export async function loadFrontend(t) {
+export async function loadFrontend(t, { privacyPages = false } = {}) {
   const drivers = [];
   t.after(() => {
     for (const driver of drivers) driver.unmount();
@@ -25,7 +25,7 @@ export async function loadFrontend(t) {
   t.mock.method(globalThis, "fetch", () => { throw new Error("Real network requests are forbidden in frontend tests"); });
   for (const [key, value] of Object.entries({
     localStorage: { getItem: () => null },
-    window: { setInterval: () => 1, clearInterval() {} },
+    window: Object.assign(new EventTarget(), { setInterval: () => 1, clearInterval() {} }),
   })) {
     const original = Object.getOwnPropertyDescriptor(globalThis, key);
     Object.defineProperty(globalThis, key, { configurable: true, value });
@@ -38,9 +38,18 @@ export async function loadFrontend(t) {
   const modules = new Map([
     ["frontend:entry", `
       export { useAccountsStore as store } from ${JSON.stringify(`${source}/stores/accounts.ts`)};
+      export { useWorkbuddyStatusRefresh } from ${JSON.stringify(`${source}/lib/use-workbuddy-status-refresh.ts`)};
       export { default as AccountsPage } from ${JSON.stringify(`${source}/pages/AccountsPage.tsx`)};
       export { ExportPanel, ImportPanel } from ${JSON.stringify(`${source}/pages/TransferPage.tsx`)};
       export { Layout, UpdateCenter } from ${JSON.stringify(`${source}/App.tsx`)};
+      ${privacyPages ? `
+        export { default as ReportPage } from ${JSON.stringify(`${source}/pages/ReportPage.tsx`)};
+        export { default as DiagnosticsPage } from ${JSON.stringify(`${source}/pages/DiagnosticsPage.tsx`)};
+        export { setPrivacyMode } from ${JSON.stringify(`${source}/stores/privacy.ts`)};
+      ` : ""}
+      export { ProfileEditor } from ${JSON.stringify(`${source}/components/sidebar-profile.tsx`)};
+      export { WindowsTitleBar } from ${JSON.stringify(`${source}/components/windows-title-bar.tsx`)};
+      export { mockWindow } from "frontend:window";
       export { calls, mockApi } from "frontend:api";
       export { clearNavigations, createHookDriver, getNavigations, setLocation } from ${JSON.stringify(hooks)};
     `],
@@ -64,10 +73,15 @@ export async function loadFrontend(t) {
       export const getCodebuddyCliStatus = (...args) => call("getCodebuddyCliStatus", args, () => ({}));
       export const getCodebuddyCnIdeStatus = (...args) => call("getCodebuddyCnIdeStatus", args, () => ({}));
       export const detectCodebuddyCnIdeAccount = (...args) => call("detectCodebuddyCnIdeAccount", args, () => ({}));
+      export const checkinAll = (...args) => call("checkinAll", args, () => ({ accounts: [] }));
+      export const refreshAccountToken = (...args) => call("refreshAccountToken", args);
+      export const saveAutoTravelConfig = (...args) => call("saveAutoTravelConfig", args, () => args[0]);
       export const getCheckinStatus = (...args) => call("getCheckinStatus", args, () => ({ ok: false }));
       export const getTravelStatus = (...args) => call("getTravelStatus", args, () => ({ ok: false }));
       export const getCreditExpiry = (...args) => call("getCreditExpiry", args, () => ({ ok: false }));
       export const getCreditStatistics = (...args) => call("getCreditStatistics", args);
+      export const getTokenStatistics = (...args) => call("getTokenStatistics", args);
+      export const copyToClipboard = (...args) => call("copyToClipboard", args);
       export const transferScan = (...args) => call("transferScan", args);
       export const transferPickOpen = (...args) => call("transferPickOpen", args);
       export const transferPreview = (...args) => call("transferPreview", args);
@@ -75,9 +89,10 @@ export async function loadFrontend(t) {
       export const asError = (error) => error.message;
       export const isDemoMode = () => false;
       export const isDesktop = () => false;
-      export const isWebui = () => true;
+      export const isWebui = () => overrides.get("isWebui")?.() ?? true;
     `],
     ["frontend:dialog", 'export { transferPickOpen as open } from "frontend:api";'],
+    ["frontend:window", "export const mockWindow = {}; export const getCurrentWindow = () => mockWindow;"],
     ["frontend:i18n", "export const t = value => value; export const useLang = () => {};"],
     ["frontend:store-hook", `
       import { useAccountsStore as store } from ${JSON.stringify(`${source}/stores/accounts.ts`)};
@@ -94,6 +109,7 @@ export async function loadFrontend(t) {
     esbuild: { jsx: "automatic" },
     resolve: { alias: [
       { find: "@tauri-apps/plugin-dialog", replacement: "frontend:dialog" },
+      { find: "@tauri-apps/api/window", replacement: "frontend:window" },
       { find: "@/lib/api", replacement: "frontend:api" },
       { find: "@/lib/i18n", replacement: "frontend:i18n" },
       { find: "@/lib/demo-mode", replacement: "frontend:demo" },
@@ -109,7 +125,10 @@ export async function loadFrontend(t) {
       },
       transform(code, id) {
         const filename = id.replaceAll("\\", "/");
-        if (![`${source}/App.tsx`, `${source}/pages/AccountsPage.tsx`, `${source}/pages/TransferPage.tsx`].includes(filename)) return;
+        if (![`${source}/App.tsx`, `${source}/components/windows-title-bar.tsx`, `${source}/components/sidebar-profile.tsx`,
+          `${source}/lib/use-workbuddy-status-refresh.ts`,
+          `${source}/pages/DiagnosticsPage.tsx`, `${source}/pages/ReportPage.tsx`, `${source}/stores/privacy.ts`,
+          `${source}/pages/AccountsPage.tsx`, `${source}/pages/TransferPage.tsx`].includes(filename)) return;
         const parsed = ts.createSourceFile(filename, code, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
         const edits = [];
         for (const node of parsed.statements) {
@@ -117,7 +136,9 @@ export async function loadFrontend(t) {
           const specifier = node.moduleSpecifier.text;
           let replacement;
           if (specifier === "react" || specifier === "react-router-dom") replacement = hooks;
+          else if (specifier === "@/lib/clipboard" && privacyPages) replacement = "frontend:api";
           else if (specifier === "@/stores/accounts") replacement = "frontend:store-hook";
+          else if (specifier === "@/lib/use-workbuddy-status-refresh" && filename.endsWith("/AccountsPage.tsx")) continue;
           else if ((specifier.startsWith("@/components/") && specifier !== "@/components/error-boundary") ||
                    (specifier.startsWith("@/pages/") && specifier !== "@/pages/AccountsPage") ||
                    specifier.startsWith("@/lib/use-")) {

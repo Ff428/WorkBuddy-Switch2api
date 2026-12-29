@@ -12,9 +12,9 @@ use tauri::Emitter;
 use wb_switch_core::modules::{
     account, auth_file, cache_move, checkin, client_ctl, codebuddy_cli, codebuddy_cn_ide,
     credit_usage, credits,
-    edition::{edition_of, parse_lenient, Edition}, export_import, oauth,
-    process, proxy, refresh, rotate, session, switch, token_stats, transfer, travel, update,
-    update_guard,
+    edition::{edition_of, parse_lenient, Edition}, expiry_priority, export_import, oauth,
+    process, proxy, rate_limit, refresh, rotate, session, switch, token_stats, transfer, travel,
+    update, update_guard,
 };
 
 #[derive(Serialize)]
@@ -33,6 +33,8 @@ pub struct AppStatus {
     #[serde(rename = "appPath")]
     app_path: String,
     version: String,
+    #[serde(rename = "rateLimits")]
+    rate_limits: Vec<serde_json::Value>,
 }
 
 /// 前端挂载成功后调用一次，告诉 Rust 侧「界面真的起来了」。
@@ -68,17 +70,18 @@ fn build_app_status() -> AppStatus {
             .to_string_lossy()
             .to_string(),
         version: update::APP_VERSION.to_string(),
+        rate_limits: rate_limit::active_limits()
+            .into_iter()
+            .map(|e| json!({ "model": e.model, "resetAt": e.reset_at }))
+            .collect(),
     }
 }
 
 /// GET /api/accounts —— 账号列表（account_meta，不含 token）。
 #[tauri::command]
-pub fn get_accounts() -> Value {
-    let metas: Vec<Value> = account::load_accounts()
-        .iter()
-        .map(account::account_meta)
-        .collect();
-    json!({ "accounts": metas })
+pub fn get_accounts() -> Result<Value, String> {
+    let metas = account::load_account_metas()?;
+    Ok(json!({ "accounts": metas }))
 }
 
 /// GET /api/codebuddy-cli/status —— CodeBuddy CLI helper 轮换状态（不含 token）。
@@ -254,6 +257,51 @@ pub fn export_accounts(account_ids: Vec<String>) -> Result<Value, String> {
 pub fn export_accounts_to_path(account_ids: Vec<String>, path: String) -> Result<Value, String> {
     export_import::export_accounts_to_path(&account_ids, &path)
         .map(|path| json!({ "ok": true, "path": path }))
+}
+
+/// WKWebView 中网页下载兼容性有限。保存路径只由系统对话框提供。
+#[tauri::command]
+pub async fn save_companion_report(
+    app: tauri::AppHandle,
+    year: u16,
+    png: Vec<u8>,
+) -> Result<bool, String> {
+    #[cfg(desktop)]
+    {
+        use tauri_plugin_dialog::DialogExt;
+
+        if crate::is_screenshot_demo()
+            || png.len() > 4 * 1024 * 1024
+            || !png.starts_with(b"\x89PNG\r\n\x1a\n")
+        {
+            return Err("Invalid report image".into());
+        }
+        tauri::async_runtime::spawn_blocking(move || {
+            let file = app
+                .dialog()
+                .file()
+                .add_filter("PNG", &["png"])
+                .set_file_name(format!("WorkBuddy-{year}.png"))
+                .blocking_save_file();
+            let Some(file) = file else { return Ok(false) };
+            let path = file.into_path().map_err(|error| error.to_string())?;
+            if !path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("png"))
+            {
+                return Err("Expected a .png file".into());
+            }
+            std::fs::write(path, png).map_err(|error| error.to_string())?;
+            Ok(true)
+        })
+        .await
+        .map_err(|error| error.to_string())?
+    }
+    #[cfg(mobile)]
+    {
+        let _ = (app, year, png);
+        Err("Desktop only".into())
+    }
 }
 
 /// POST /api/import/preview —— 解析导入文件并返回脱敏预览（含文件内索引）。
@@ -541,8 +589,7 @@ pub fn get_rotate_logs() -> Value {
 #[tauri::command]
 pub async fn refresh_account_token(account_id: String) -> Result<Value, String> {
     let acc = account::find_account(&account_id).ok_or("账号不存在")?;
-    let fresh = refresh::refresh_account_token(acc).await;
-    Ok(account::account_meta(&fresh))
+    refresh::refresh_account_meta(acc).await
 }
 
 // ---------------------------------------------------------------------------
@@ -678,7 +725,12 @@ pub fn set_launch_at_login_enabled(_app: tauri::AppHandle, enabled: bool) -> Res
 /// 读取反代配置（国内版 / 国际版双入口 + 账号白名单）。
 #[tauri::command]
 pub fn get_proxy_config() -> Result<Value, String> {
-    serde_json::to_value(proxy::load_proxy_config()).map_err(|e| e.to_string())
+    let config = proxy::load_proxy_config();
+    let mut payload = serde_json::to_value(&config).map_err(|e| e.to_string())?;
+    for edition in wb_switch_core::modules::edition::Edition::ALL {
+        payload[edition.key()]["importRevision"] = json!(config.endpoint(edition).import_revision(edition));
+    }
+    Ok(payload)
 }
 
 /// 保存反代配置并立即生效（启用/停用、改地址、改 key 都在这里完成）。
@@ -703,7 +755,7 @@ pub fn save_proxy_edition_config(request: tauri::ipc::Request<'_>) -> Result<Val
         Some("international") => wb_switch_core::modules::edition::Edition::International,
         _ => return Err("版本必须是 domestic 或 international".to_string()),
     };
-    let endpoint: proxy::Endpoint = serde_json::from_value(
+    let mut endpoint: proxy::Endpoint = serde_json::from_value(
         body.get("endpoint").cloned().ok_or("缺少 endpoint 配置")?
     ).map_err(|e| format!("配置格式不正确：{e}"))?;
     let upstream = body.get("upstream_proxy").map(|value| {
@@ -711,7 +763,14 @@ pub fn save_proxy_edition_config(request: tauri::ipc::Request<'_>) -> Result<Val
             value.as_str().map(|v| Some(v.to_string())).ok_or_else(|| "出网代理必须是字符串或 null".to_string())
         }
     }).transpose()?;
-    proxy_save_response(proxy::save_proxy_edition_config_with_upstream(edition, endpoint, upstream)?)
+    endpoint.normalize_listen(edition)?;
+    let listen = endpoint.listen.clone();
+    let revision = endpoint.import_revision(edition);
+    let outcomes = proxy::save_proxy_edition_config_with_upstream(edition, endpoint, upstream)?;
+    let mut payload = proxy_save_response(outcomes)?;
+    payload["importRevision"] = json!(revision);
+    payload["listen"] = json!(listen);
+    Ok(payload)
 }
 
 fn proxy_save_response(results: Vec<(wb_switch_core::modules::edition::Edition, Result<(), String>)>) -> Result<Value, String> {
@@ -764,24 +823,7 @@ pub fn update_account_display(account_id: String, patch: Value) -> Result<Value,
 /// 设置账号分组："desktop"=桌面端 / "proxy"=反代API / ""=未分组。
 #[tauri::command]
 pub fn set_account_group(account_id: String, group: String) -> Result<Value, String> {
-    let g = group.trim().to_string();
-    if !g.is_empty() && g != "desktop" && g != "proxy" {
-        return Err(format!("未知分组：{g}"));
-    }
-    account::update_accounts(|accounts| {
-        let target = accounts.iter_mut()
-            .find(|a| a.get("id").and_then(Value::as_str) == Some(account_id.as_str()))
-            .ok_or_else(|| "账号不存在".to_string())?;
-        if let Some(obj) = target.as_object_mut() {
-            if g.is_empty() {
-                obj.remove("group");
-            } else {
-                obj.insert("group".to_string(), json!(g));
-            }
-        }
-        Ok(())
-    })?;
-    Ok(json!({ "ok": true, "id": account_id, "group": g }))
+    account::set_account_group(&account_id, &group)
 }
 
 /// 反代用量统计（即使服务没在跑也能读历史数据）。
@@ -815,6 +857,47 @@ pub async fn get_proxy_models(edition: Option<String>) -> Result<Value, String> 
     // 不传 edition = 国内版 + 国际版各拉一次再分档返回；
     // 传 "domestic" / "international" 只拉那一档。两版模型列表不一样，必须分开看。
     proxy::fetch_models(edition).await
+}
+
+/// 临期积分扫描：对指定版本入口当前参与反代的账号执行一次「到期查询」，
+/// 按「到期日（Asia/Shanghai 自然日）升序 → 桶内临期总量降序」排出临期榜并落盘快照。
+///
+/// 复用与「到期查询」完全相同的 `get_credit_expiry` 链路，不新增刷新路径。
+#[tauri::command]
+pub async fn scan_proxy_expiry_priority(
+    edition: String,
+    deadline: String,
+    accounts: Vec<String>,
+    low_credit_threshold: f64,
+) -> Result<Value, String> {
+    let edition = expiry_priority::require_edition(&edition)?;
+    let deadline = deadline.trim().to_string();
+    if expiry_priority::deadline_end_ms(&deadline).is_none() {
+        return Err("截止日格式应为 YYYY-MM-DD".to_string());
+    }
+    let result = expiry_priority::scan_for_edition(
+        edition, &deadline, &accounts, low_credit_threshold,
+    ).await?;
+    serde_json::to_value(result).map_err(|e| e.to_string())
+}
+
+/// 只读预览账号列表的「反代在用」与「下一个优选」两个标，不触发扫描或 token 刷新。
+#[tauri::command]
+pub fn get_proxy_expiry_priority_preview(edition: String) -> Result<Value, String> {
+    Ok(proxy::selection_preview(expiry_priority::require_edition(&edition)?))
+}
+
+/// 只读读取已落盘的临期优先快照（供弹窗打开时展示上次扫描结果），不触发扫描或 token 刷新。
+#[tauri::command]
+pub fn get_proxy_expiry_priority_snapshot(
+    edition: String,
+    deadline: String,
+) -> Result<Option<Value>, String> {
+    let edition = expiry_priority::require_edition(&edition)?;
+    let snapshot = expiry_priority::load_snapshot(edition, deadline.trim());
+    snapshot
+        .map(|s| serde_json::to_value(s).map_err(|e| e.to_string()))
+        .transpose()
 }
 
 // ---------------------------------------------------------------------------

@@ -13,6 +13,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import * as api from "@/lib/api";
+import { displayName } from "@/lib/account-display";
 import { editionLabel, type AccountMeta } from "@/lib/types";
 import { useAccountsStore } from "@/stores/accounts";
 
@@ -78,9 +79,16 @@ export function OAuthLoginDialog({ open, onOpenChange, edition = "domestic" }: P
         if (res.done) {
           session.current = null;
           if (res.result) {
-            await reconcileAccounts();
-            if (!cancelled && active.generation === generation.current) setResult(res.result);
+            setResult(res.result);
+            try {
+              await reconcileAccounts([res.result.id]);
+            } catch {
+              if (!cancelled && active.generation === generation.current) {
+                setError(t("账号已保存，账号列表加载失败。请重新打开账号页。"));
+              }
+            }
           } else {
+            setLoginId(null);
             setError(res.error || t("登录失败"));
           }
           return;
@@ -171,7 +179,7 @@ export function OAuthLoginDialog({ open, onOpenChange, edition = "domestic" }: P
         {result && (
           <Alert>
             <AlertDescription>
-              已采集账号：{result.nickname || result.email || result.id}
+              {t("已采集账号：{p0}", { p0: displayName(result) })}
             </AlertDescription>
           </Alert>
         )}

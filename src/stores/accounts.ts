@@ -1,6 +1,7 @@
 import { t } from "@/lib/i18n";
 import { create } from "zustand";
 import * as api from "@/lib/api";
+import { isCreditAuthError } from "@/lib/credit-error";
 import type {
   AccountMeta,
   AppStatus,
@@ -11,7 +12,9 @@ import type {
 
 /** In-flight credit fetches, shared so a remount does not start a second round. */
 const creditInflight = new Map<string, Promise<void>>();
-let visibleCreditRefreshes = 0;
+const visibleCreditRefreshes = new Set<string>();
+// 批量签到等异步操作可能带回旧 id。只排除已知移除的账号，允许列表外的单独查询。
+const removedAccountIds = new Set<string>();
 let statusInflight: Promise<AppStatus> | undefined;
 /** Only the latest full load may commit its snapshot or completion state. */
 let accountsLoadVersion = 0;
@@ -25,11 +28,20 @@ function fetchStatus(): Promise<AppStatus> {
   return statusInflight;
 }
 
+function errorMessage(error: unknown): string {
+  try {
+    return api.asError(error) || t("未知错误");
+  } catch {
+    // 宿主的拒绝值不一定能被 JSON.stringify 序列化，不能因此跳过 loading 清理。
+    return t("未知错误");
+  }
+}
+
 async function fetchCreditExpiry(id: string): Promise<CreditExpiry> {
   try {
     return await api.getCreditExpiry(id);
   } catch (e) {
-    return { ok: false, error: api.asError(e) };
+    return { ok: false, error: errorMessage(e) };
   }
 }
 
@@ -60,7 +72,7 @@ interface AccountsState {
   clientStatus: ClientStatusState;
   /** 局部更新客户端状态，避免为一路状态重设另外几路。 */
   setClientStatus: (patch: Partial<ClientStatusState>) => void;
-  fetchAll: () => Promise<void>;
+  fetchAll: (fresh?: boolean) => Promise<void>;
   refreshStatus: (signal?: AbortSignal) => Promise<void>;
   deleteAccount: (id: string) => Promise<void>;
   /** 本地就地更新账号分组（不重新拉列表，避免整页 loading）。 */
@@ -75,7 +87,44 @@ interface AccountsState {
    * - 传 `edition`：只导该档位（账号页的「导入本机账号」按钮按当前标签页传）。
    */
   importLocal: (edition?: string) => Promise<AccountMeta>;
-  reconcileAccounts: () => Promise<void>;
+  reconcileAccounts: (renewedIds?: string[]) => Promise<void>;
+}
+
+function invalidateCredits(state: AccountsState, ids: string[]) {
+  if (!ids.length) return {};
+  const creditMap = { ...state.creditMap };
+  const creditLoadingMap = { ...state.creditLoadingMap };
+  const creditUpdatedAtMap = { ...state.creditUpdatedAtMap };
+  for (const id of ids) {
+    creditInflight.delete(id);
+    visibleCreditRefreshes.delete(id);
+    delete creditMap[id];
+    delete creditLoadingMap[id];
+    delete creditUpdatedAtMap[id];
+  }
+  return { creditMap, creditLoadingMap, creditUpdatedAtMap, refreshingCredits: visibleCreditRefreshes.size > 0 };
+}
+
+// 同一 id 可被重新导入或授权；昵称、备注、分组等展示字段不影响积分请求。
+function creditContextChanged(before: AccountMeta, after: AccountMeta) {
+  return before.uid !== after.uid || (before.edition ?? "domestic") !== (after.edition ?? "domestic") ||
+    before.createdAt !== after.createdAt || before.refreshedAt !== after.refreshedAt ||
+    before.expiresAt !== after.expiresAt || before.refreshExpiresAt !== after.refreshExpiresAt ||
+    !!before.credentialsEncrypted !== !!after.credentialsEncrypted ||
+    !!before.apiRefreshRejected !== !!after.apiRefreshRejected ||
+    !!before.needsRelogin !== !!after.needsRelogin || !!before.sessionRevoked !== !!after.sessionRevoked;
+}
+
+function accountSnapshot(state: AccountsState, accounts: AccountMeta[]) {
+  const next = new Map(accounts.map((a) => [a.id, a]));
+  for (const id of next.keys()) removedAccountIds.delete(id);
+  const invalidated: string[] = [];
+  for (const before of state.accounts) {
+    const after = next.get(before.id);
+    if (!after) removedAccountIds.add(before.id);
+    if (!after || creditContextChanged(before, after)) invalidated.push(before.id);
+  }
+  return { accounts, loading: false, error: null, ...invalidateCredits(state, invalidated) };
 }
 
 export const useAccountsStore = create<AccountsState>((set, get) => ({
@@ -94,17 +143,19 @@ export const useAccountsStore = create<AccountsState>((set, get) => ({
     set((s) => ({ clientStatus: { ...s.clientStatus, ...patch } }));
   },
 
-
-  async fetchAll() {
+  async fetchAll(fresh = false) {
     const version = ++accountsLoadVersion;
     set({ loading: true, error: null });
+    const previousStatus = get().status;
     try {
-      const [status, { accounts }] = await Promise.all([fetchStatus(), api.getAccounts()]);
+      const [status, { accounts }] = await Promise.all([fetchStatus(), api.getAccounts(fresh)]);
       if (version !== accountsLoadVersion) return;
-      set({ status, accounts, loading: false, error: null });
+      // 等列表期间，独立的状态轮询可能已提交更新的当前账号。
+      const state = get();
+      set({ ...accountSnapshot(state, accounts), status: state.status === previousStatus ? status : state.status });
     } catch (e) {
       if (version !== accountsLoadVersion) return;
-      set({ error: api.asError(e), loading: false });
+      set({ error: errorMessage(e), loading: false });
     }
   },
 
@@ -129,20 +180,12 @@ export const useAccountsStore = create<AccountsState>((set, get) => ({
   async deleteAccount(id: string) {
     await api.deleteAccount(id);
     accountsLoadVersion++;
-    creditInflight.delete(id);
-    const { creditMap, creditLoadingMap, creditUpdatedAtMap } = get();
-    const nextCredits = { ...creditMap };
-    const nextLoading = { ...creditLoadingMap };
-    const nextUpdatedAt = { ...creditUpdatedAtMap };
-    delete nextCredits[id];
-    delete nextLoading[id];
-    delete nextUpdatedAt[id];
+    removedAccountIds.add(id);
+    const state = get();
     set({
       loading: false,
-      accounts: get().accounts.filter((a) => a.id !== id),
-      creditMap: nextCredits,
-      creditLoadingMap: nextLoading,
-      creditUpdatedAtMap: nextUpdatedAt,
+      accounts: state.accounts.filter((a) => a.id !== id),
+      ...invalidateCredits(state, [id]),
     });
   },
 
@@ -155,44 +198,90 @@ export const useAccountsStore = create<AccountsState>((set, get) => ({
   },
 
   async importLocal(edition) {
-    if (edition) {
-      // 只导指定档位（账号页按当前标签页传）；该版本没登录就直接报错，
-      // 因为用户明确点了这一个版本的「导入本机账号」。
-      const res = await api.importLocal(edition);
-      await get().reconcileAccounts();
-      return res.account;
-    }
-    // 未指定档位：同时扫国内版与国际版，装了哪个客户端就导哪个，都没登录才报错。
-    const imported = await api.importLocalAllEditions();
+    const imported = edition ? [(await api.importLocal(edition)).account] : await api.importLocalAllEditions();
     if (!imported.length) {
       throw new Error(t("未读到本机任一版本的登录信息（国内版 / 国际版都未登录或未安装）"));
     }
-    await get().reconcileAccounts();
+    await get().reconcileAccounts(imported.map((a) => a.id));
     return imported[0];
   },
 
-  async reconcileAccounts() {
+  async reconcileAccounts(renewedIds = []) {
     const version = ++accountsLoadVersion;
     try {
+      // OAuth 轮询是实时读，不会自动清除授权期间缓存的账号列表。
+      api.invalidateApiCache?.();
+      // 本机导入或扫码已写入，元数据相同或列表回读失败时也不能复用旧积分。
+      if (renewedIds.length) {
+        for (const id of renewedIds) removedAccountIds.delete(id);
+        set(invalidateCredits(get(), renewedIds));
+      }
       const { accounts } = await api.getAccounts();
-      if (version === accountsLoadVersion) set({ accounts, loading: false, error: null });
+      if (version === accountsLoadVersion) set(accountSnapshot(get(), accounts));
     } catch (e) {
       if (version !== accountsLoadVersion) return;
-      set({ loading: false, error: api.asError(e) });
+      set({ loading: false, error: errorMessage(e) });
       throw e;
     }
   },
 }));
 
-async function loadCredits(accountIds: string[], force: boolean, silent: boolean) {
-  const ids = [...new Set(accountIds.filter(Boolean))];
-  if (ids.length === 0) return;
+/** 惰性刷新可能刚写入拒绝标记。每批只回读一次，不根据 401 推断吊销或重发积分请求。 */
+async function syncCreditFailures(failed: Map<string, CreditExpiry>) {
+  const version = accountsLoadVersion;
+  const current = (s: AccountsState, a: AccountMeta) =>
+    failed.has(a.id) && failed.get(a.id) === s.creditMap[a.id] && !creditInflight.has(a.id) &&
+    !a.sessionRevoked && !a.needsRelogin && !a.credentialsEncrypted && !a.apiRefreshRejected;
+  const state = useAccountsStore.getState();
+  if (!state.accounts.some((a) => current(state, a))) return;
+  const result = await api.getAccounts(true).catch(() => null);
+  if (!Array.isArray(result?.accounts) || version !== accountsLoadVersion) return;
+  const byId = new Map(result.accounts.map((a) => [a.id, a]));
+  useAccountsStore.setState((s) => {
+    let changed = false;
+    const accounts = s.accounts.map((a) => {
+      const next = byId.get(a.id);
+      if (!next || !current(s, a) || a.uid !== next.uid ||
+          (a.edition ?? "domestic") !== (next.edition ?? "domestic")) return a;
+      const { sessionRevoked, needsRelogin, needsReloginReason, apiRefreshRejected } = next;
+      if (!sessionRevoked && !needsRelogin && !apiRefreshRejected) return a;
+      changed = true;
+      return { ...a, sessionRevoked, needsRelogin, needsReloginReason, apiRefreshRejected };
+    });
+    return changed ? { accounts } : s;
+  });
+}
 
+async function loadCredits(accountIds: string[], force: boolean, silent: boolean) {
+  const ids = [...new Set(accountIds.filter((id) => id && !removedAccountIds.has(id)))];
   const state = useAccountsStore.getState();
   const needed = force ? ids : ids.filter((id) => state.creditMap[id] === undefined || creditInflight.has(id));
   if (needed.length === 0) return;
+
+  const failed = new Map<string, CreditExpiry>();
+  const requests = needed.map((id) => {
+    if (force && !silent) visibleCreditRefreshes.add(id);
+    const existing = creditInflight.get(id);
+    if (existing) return existing;
+    const pending = fetchCreditExpiry(id).then((result) => {
+      if (creditInflight.get(id) !== pending) return;
+      if (!result.ok && isCreditAuthError(result.error)) failed.set(id, result);
+      // 先释放锁再通知订阅者，允许在收到失败结果时立即重试。
+      creditInflight.delete(id);
+      visibleCreditRefreshes.delete(id);
+      const now = Date.now();
+      useAccountsStore.setState((s) => ({
+        creditMap: { ...s.creditMap, [id]: result },
+        creditUpdatedAtMap: { ...s.creditUpdatedAtMap, [id]: now },
+        creditLoadingMap: { ...s.creditLoadingMap, [id]: false },
+        refreshingCredits: visibleCreditRefreshes.size > 0,
+        lastCreditRefreshAt: now,
+      }));
+    });
+    creditInflight.set(id, pending);
+    return pending;
+  });
   if (!silent) {
-    if (force) visibleCreditRefreshes++;
     useAccountsStore.setState((s) => {
       // 非 force 的补查只针对缺数据/进行中的账号：已有数据的卡片不能被切回「查询中…」。
       const loadingIds = force ? needed : needed.filter((id) => s.creditMap[id] === undefined);
@@ -200,29 +289,10 @@ async function loadCredits(accountIds: string[], force: boolean, silent: boolean
         creditLoadingMap: loadingIds.length
           ? { ...s.creditLoadingMap, ...Object.fromEntries(loadingIds.map((id) => [id, true])) }
           : s.creditLoadingMap,
-        refreshingCredits: visibleCreditRefreshes > 0,
+        refreshingCredits: visibleCreditRefreshes.size > 0,
       };
     });
   }
-  try {
-    await Promise.all(needed.map((id) => {
-      const existing = creditInflight.get(id);
-      if (existing) return existing;
-      const pending = fetchCreditExpiry(id).then((result) => {
-        if (creditInflight.get(id) !== pending) return;
-        useAccountsStore.setState((s) => ({
-          creditMap: { ...s.creditMap, [id]: result },
-          creditUpdatedAtMap: { ...s.creditUpdatedAtMap, [id]: Date.now() },
-          creditLoadingMap: { ...s.creditLoadingMap, [id]: false },
-        }));
-      }).finally(() => {
-        if (creditInflight.get(id) === pending) creditInflight.delete(id);
-      });
-      creditInflight.set(id, pending);
-      return pending;
-    }));
-  } finally {
-    if (force && !silent) visibleCreditRefreshes--;
-    useAccountsStore.setState({ lastCreditRefreshAt: Date.now(), refreshingCredits: visibleCreditRefreshes > 0 });
-  }
+  await Promise.all(requests);
+  if (failed.size) await syncCreditFailures(failed);
 }

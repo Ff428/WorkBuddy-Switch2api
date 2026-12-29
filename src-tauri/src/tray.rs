@@ -51,6 +51,7 @@ pub fn setup(app: &mut tauri::App) -> tauri::Result<()> {
 }
 
 pub fn on_window_event<R: Runtime>(window: &Window<R>, event: &WindowEvent) {
+    crate::desktop_pet::on_window_event(window, event);
     if window.label() != MAIN_WINDOW_LABEL {
         return;
     }
@@ -306,6 +307,7 @@ fn enter_lightweight<R: Runtime>(app: &AppHandle<R>) {
             return;
         }
     }
+    crate::webview_guard::cancel_startup();
     apply_dock_visible(app, false);
     LIGHTWEIGHT_MODE.store(true, Ordering::Release);
     refresh_tray_menu(app);

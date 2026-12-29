@@ -1,10 +1,12 @@
-import { t } from "@/lib/i18n";
-import { useEffect, useRef, useState } from "react";
+import { getLang, t } from "@/lib/i18n";
+import { useEffect, useLayoutEffect, useCallback, useRef, useState, type ReactNode } from "react";
 import { useSearchParams } from "react-router-dom";
-import { Check, Copy, ListPlus, Loader2, Plus, RefreshCw, Save, Trash2, Users } from "lucide-react";
+import { ArrowRight, CalendarClock, Check, Copy, ListPlus, Loader2, Plus, RefreshCw, Save, Trash2, Users } from "lucide-react";
 import { toast } from "sonner";
 
 import { Alert, AlertDescription } from "@/components/ui/alert";
+import { AgentImport } from "@/components/agent-import";
+import { ModelCenter } from "@/components/model-center";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
@@ -19,14 +21,23 @@ import {
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Switch } from "@/components/ui/switch";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { displayName } from "@/lib/account-display";
 import * as api from "@/lib/api";
 import {
   accountGroupLabel,
+  DEFAULT_EXPIRY_THRESHOLD,
   EDITIONS,
+  EXPIRY_SNAPSHOT_TTL_MS,
   type AccountMeta,
+  type ExpiryPriorityFrozenModel,
+  type ExpiryPriorityPreview,
+  type ExpiryPriorityScanResult,
   type ProxyConfig,
   type ProxyEndpoint,
+  type ProxyExpiryPriorityConfig,
   type ProxyEndpointStatus,
+  type ProxyModelMeta,
   type ProxyModels,
   type ProxyStatus,
   type ProxyUsage,
@@ -94,7 +105,9 @@ function groupAccounts(accounts: AccountMeta[]): AccountGroup[] {
  * 刻意**不带自己的外框** —— 它渲染在页面那张 `Card` 里面，再套一层边框只会
  * 显得嵌套。分隔线由各行自己给，和页面里其它设置行保持一致。
  */
-type EndpointDraft = Omit<ProxyEndpoint, "aliases" | "extra_models" | "api_keys"> & {
+type ExpiryDraft = Omit<ProxyExpiryPriorityConfig, "low_credit_threshold"> & { low_credit_threshold?: number | string };
+type EndpointDraft = Omit<ProxyEndpoint, "aliases" | "extra_models" | "api_keys" | "importRevision" | "expiry_priority"> & {
+  expiry_priority?: ExpiryDraft;
   aliases: string;
   extra_models: string;
   api_keys: Array<{ key: string; note: string; models: string }>;
@@ -103,9 +116,10 @@ type ConfigDraft = Omit<ProxyConfig, "domestic" | "international"> & {
   domestic: EndpointDraft;
   international: EndpointDraft;
 };
-function endpointDraft(ep: ProxyEndpoint): EndpointDraft {
-  return { ...ep, aliases: formatAliases(ep.aliases), extra_models: ep.extra_models.join(", "),
-    api_keys: (ep.api_keys ?? []).map((key) => ({ ...key, models: key.models.join(", ") })) };
+function endpointDraft({ importRevision: _revision, ...ep }: ProxyEndpoint): EndpointDraft {
+  // Only the saved endpoint owns the import revision. Never send it back in a save request.
+  return { ...ep, aliases: formatAliases(ep.aliases), extra_models: (ep.extra_models ?? []).join(", "),
+    api_keys: (ep.api_keys ?? []).map((key) => ({ ...key, models: (key.models ?? []).join(", ") })) };
 }
 
 function EndpointSection({
@@ -408,17 +422,268 @@ function StatCard({ label, value, hint }: { label: string; value: string; hint?:
   );
 }
 
-function bucketRow(name: string, b: UsageBucket) {
+/** 用量列表统一列网格：名称（自适应）| 请求数 | 输入 tokens | 输出 tokens，表头与行共用。 */
+const USAGE_GRID = "grid grid-cols-[minmax(0,1fr)_68px_minmax(88px,116px)_minmax(88px,116px)] items-center gap-3";
+
+function bucketRow(key: string, name: string, b: UsageBucket, badge?: ReactNode) {
   return (
-    <div key={name} className="flex items-center justify-between gap-3 px-3 py-2 text-[13px]">
-      <span className="min-w-0 flex-1 truncate">{name}</span>
-      <span className="shrink-0 tabular-nums text-muted-foreground">
-        {num(b.requests)} 次
+    <div key={key} className={`${USAGE_GRID} px-3 py-2 text-[13px]`}>
+      <span className="flex min-w-0 items-center gap-1.5">
+        <span className="min-w-0 truncate">{name}</span>
+        {badge}
       </span>
-      <span className="w-28 shrink-0 text-right tabular-nums leading-tight text-muted-foreground">
-        {num(b.promptTokens)} / {num(b.completionTokens)}
-      </span>
+      <span className="text-right tabular-nums text-muted-foreground">{num(b.requests)}</span>
+      <span className="text-right tabular-nums text-muted-foreground">{num(b.promptTokens)}</span>
+      <span className="text-right tabular-nums text-muted-foreground">{num(b.completionTokens)}</span>
     </div>
+  );
+}
+
+/** 免费模型小标：仅基于上游 /v3/config 的 credits == "x0.00"，不改变任何复制/请求行为。 */
+function FreeModelBadge() {
+  return (
+    <span className="shrink-0 rounded border border-emerald-500/30 bg-emerald-500/10 px-1.5 py-0.5 text-[10px] leading-none text-emerald-600 dark:text-emerald-400">
+      {t("免费")}
+    </span>
+  );
+}
+
+/** 模型倍率标签：免费显示「免费」，官方系数估算倍率绿底，纯文案活动显示官方基础倍率并附说明。 */
+function CreditTag({ meta, fallbackFree = false }: { meta?: ProxyModelMeta; fallbackFree?: boolean }) {
+  if (fallbackFree) return <FreeModelBadge />;
+  const effective = meta?.effective_credits === "x0.00" ? meta.credits : meta?.effective_credits ?? meta?.credits;
+  if (effective) {
+    const discounted = Boolean(meta?.credits && meta.credits !== effective);
+    const prefix = meta?.promotion_label ? `${meta.promotion_label}：` : "";
+    const hint = meta?.promotion_hint ? `${prefix}${meta.promotion_hint}` : "";
+    if (discounted) {
+      return (
+        <span
+          title={[`官方倍率 ${meta?.credits} → 按系数估算 ${effective}`, hint].filter(Boolean).join(" · ")}
+          className="shrink-0 rounded border border-emerald-500/30 bg-emerald-500/10 px-1.5 py-0.5 text-[10px] leading-none tabular-nums text-emerald-600 dark:text-emerald-400"
+        >
+          {effective}
+        </span>
+      );
+    }
+    const copyOnly = Boolean(meta?.promotion_hint && meta.promotion_numeric === false);
+    return (
+      <span
+        title={
+          copyOnly
+            ? `官方基础倍率 ${effective} · ${hint}（官方未提供数值折扣，实际扣费以官方为准）`
+            : effective
+        }
+        className="shrink-0 rounded border border-blue-500/30 bg-blue-500/10 px-1.5 py-0.5 text-[10px] leading-none tabular-nums text-blue-600 dark:text-blue-400"
+      >
+        {effective}
+        {copyOnly ? <span className="ml-1 text-[9px] opacity-80">活动</span> : null}
+      </span>
+    );
+  }
+  return null;
+}
+
+function sameSelection(a: string[], b: string[]) {
+  const uids = new Set(a);
+  return uids.size === new Set(b).size && b.every((uid) => uids.has(uid));
+}
+
+function expiryThreshold(value: ExpiryDraft["low_credit_threshold"]) {
+  if (value === undefined) return DEFAULT_EXPIRY_THRESHOLD;
+  const n = Number(value);
+  return String(value).trim() && Number.isFinite(n) && n >= 0 ? n : NaN;
+}
+
+function validExpiryDeadline(value: string) {
+  const date = new Date(value + "T00:00:00Z");
+  return /^\d{4}-\d{2}-\d{2}$/.test(value) && Number.isFinite(date.getTime()) && date.toISOString().startsWith(value);
+}
+
+function matchesExpiry(result: ExpiryPriorityScanResult | ExpiryPriorityPreview, edition: string, endpoint: ProxyEndpoint) {
+  const deadline = endpoint.expiry_priority?.deadline?.trim() ?? "";
+  return result.ok && result.deadline?.trim() === deadline &&
+    ("edition" in result ? result.edition === edition && result.enabled === Boolean(endpoint.expiry_priority?.enabled) :
+      result.key === edition + ":" + deadline) &&
+    result.low_credit_threshold === expiryThreshold(endpoint.expiry_priority?.low_credit_threshold) &&
+    Array.isArray(result.selected_uids) && sameSelection(result.selected_uids, endpoint.accounts);
+}
+
+function snapshotExpiresAt(result: ExpiryPriorityScanResult) {
+  return Math.min(result.scanned_at + EXPIRY_SNAPSHOT_TTL_MS, Date.parse(result.deadline + "T23:59:59.999+08:00") + 1);
+}
+
+/** 同一临期榜里的账号展示名：优先用账号库里的统一展示名，找不到回退快照里的名字 / uid 前 8 位。 */
+function expiryRankName(accounts: AccountMeta[], accountId: string, fallback?: string): string {
+  const acc = accounts.find((a) => (a.uid && a.uid === accountId) || a.id === accountId);
+  return acc ? displayName(acc) : fallback || accountId.slice(0, 8);
+}
+
+/** 临期榜里某个到期日桶的标签：`MM-DD（周X）`，按 Asia/Shanghai 自然日展示。 */
+function expiryBucketLabel(dayMs: number): string {
+  return new Intl.DateTimeFormat(getLang(), {
+    timeZone: "Asia/Shanghai",
+    month: "2-digit",
+    day: "2-digit",
+    weekday: "short",
+  }).format(new Date(dayMs));
+}
+
+/** 毫秒时间戳 → `YYYY-MM-DD HH:mm`（Asia/Shanghai），用于「扫描于」「最早到期」等提示。 */
+function shanghaiDateTime(ms?: number | null): string {
+  if (!ms) return "";
+  return new Intl.DateTimeFormat(getLang(), {
+    timeZone: "Asia/Shanghai",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: false,
+  }).format(new Date(ms));
+}
+
+/** 临期优先弹窗：从「参与轮转」行右侧按钮打开 —— 开关 + 截止日 + 扫描 + 临期排行榜。 */
+function ExpiryPriorityDialog({
+  onClose, edition, draft, dirty, result, scanning, busy, error, onChange, onScan, accounts,
+}: {
+  onClose: () => void;
+  edition: "domestic" | "international";
+  draft: ExpiryDraft;
+  dirty: boolean;
+  result: ExpiryPriorityScanResult | null;
+  scanning: boolean;
+  busy: boolean;
+  error: string | null;
+  onChange: (patch: Partial<ExpiryDraft>) => void;
+  onScan: () => void;
+  accounts: AccountMeta[];
+}) {
+  const ranked = result?.accounts ?? [];
+  const rankedWithBuckets = ranked.filter((a) => a.buckets.length > 0);
+  const unranked = ranked.length - rankedWithBuckets.length;
+  const thresholdValid = Number.isFinite(expiryThreshold(draft.low_credit_threshold));
+  const deadlineValid = validExpiryDeadline(draft.deadline?.trim() ?? "");
+  return (
+    <Dialog open onOpenChange={(open) => { if (!open) onClose(); }}>
+      <DialogContent className="max-h-[85vh] max-w-lg overflow-y-auto">
+        <DialogHeader>
+          <DialogTitle>{t("临期优先")}</DialogTitle>
+          <DialogDescription>
+            {t("新会话优先使用最早到期的积分，同一天到期时优先选择积分更多的账号。快照有效期为 5 分钟。")}
+          </DialogDescription>
+        </DialogHeader>
+
+        <div className="min-w-0 space-y-3">
+          <div className="flex items-center justify-between gap-3 rounded-lg border border-border/60 px-3 py-2">
+            <Label htmlFor={`proxy-expiry-priority-${edition}`} className="text-[13px] leading-4">
+              {t("开启临期优先")}
+            </Label>
+            <Switch
+              id={`proxy-expiry-priority-${edition}`}
+              checked={draft.enabled}
+              disabled={busy}
+              onCheckedChange={(enabled) => onChange({ enabled })}
+              aria-label={t("临期优先")}
+            />
+          </div>
+          <div className="grid gap-3 sm:grid-cols-2">
+            <div className="min-w-0 space-y-1">
+              <Label htmlFor={`proxy-expiry-deadline-${edition}`}>{t("截止日")}</Label>
+              <Input
+                id={`proxy-expiry-deadline-${edition}`}
+                type="date"
+                value={draft.deadline ?? ""}
+                disabled={busy}
+                onChange={(e) => onChange({ deadline: e.target.value })}
+                className="h-8 w-full"
+              />
+            </div>
+            <div className="min-w-0 space-y-1">
+              <Label htmlFor={`proxy-expiry-threshold-${edition}`}>{t("积分包余额阈值")}</Label>
+              <Input
+                id={`proxy-expiry-threshold-${edition}`}
+                type="number" min={0} step="any"
+                value={draft.low_credit_threshold ?? DEFAULT_EXPIRY_THRESHOLD}
+                disabled={busy}
+                aria-invalid={!thresholdValid}
+                onChange={(e) => onChange({ low_credit_threshold: e.target.value })}
+                className="h-8 w-full"
+              />
+            </div>
+          </div>
+          <p className="text-xs text-muted-foreground">
+            {t("只统计截至当天（北京时间）到期且尚未过期的积分包。单包余额必须大于阈值，设为 0 可计入所有正余额。")}
+          </p>
+          {!thresholdValid && <p role="alert" className="text-xs text-destructive">{t("积分包余额阈值必须是非负数")}</p>}
+          {draft.enabled && !deadlineValid && <p role="alert" className="text-xs text-destructive">{t("请选择有效的截止日期。")}</p>}
+          <div className="flex flex-wrap items-center gap-2">
+            <Button variant="outline" size="sm" className="h-8 shrink-0" onClick={onScan}
+              disabled={busy || scanning || dirty || !draft.enabled || !deadlineValid || !thresholdValid}>
+              {scanning ? <Loader2 className="size-3.5 animate-spin" /> : <RefreshCw className="size-3.5" />}
+              {t("扫描临期")}
+            </Button>
+            {dirty && <span className="text-xs text-amber-700 dark:text-amber-400">{t("账号名单或临期设置已修改，请先关闭弹窗并保存，再扫描。")}</span>}
+          </div>
+          {error && <p role="alert" className="break-words text-xs text-destructive">{error}</p>}
+          {result ? (
+            <div>
+              <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground">
+                <span>{t("扫描于 {p0}", { p0: shanghaiDateTime(result.scanned_at) })}</span>
+                <span>{t("截止 {p0}", { p0: result.deadline })}</span>
+                <span>{t("符合条件的账号数：{p0}", { p0: rankedWithBuckets.length })}</span>
+                {unranked > 0 && <span>{t("无符合条件积分包的账号数：{p0}", { p0: unranked })}</span>}
+              </div>
+              {rankedWithBuckets.length === 0 ? (
+                <p className="mt-2 rounded-lg border border-border/60 px-3 py-2 text-xs text-muted-foreground">
+                  {t("没有符合截止日和阈值的积分包，将按常规顺序轮转")}
+                </p>
+              ) : (
+                <ol className="mt-2 divide-y divide-border/40 overflow-hidden rounded-lg border border-border/60">
+                  {rankedWithBuckets.map((acc, idx) => (
+                    <li key={acc.account_id} className="flex items-start gap-3 px-3 py-2">
+                      <span className="mt-0.5 flex size-5 shrink-0 items-center justify-center rounded-full bg-muted text-[11px] font-medium tabular-nums text-muted-foreground">
+                        {idx + 1}
+                      </span>
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="min-w-0 break-words text-[13px] leading-4">
+                            {expiryRankName(accounts, acc.account_id, acc.account_name)}
+                          </span>
+                          <span className="shrink-0 text-xs tabular-nums text-muted-foreground">
+                            {t("临期共 {p0}", { p0: num(acc.total_expiring) })}
+                          </span>
+                        </div>
+                        <div className="mt-1 flex flex-wrap gap-1.5">
+                          {acc.buckets.map((bucket) => (
+                            <span
+                              key={bucket.day}
+                              className="inline-flex items-center gap-1 rounded border border-border/60 bg-muted/40 px-1.5 py-0.5 text-[11px] leading-4"
+                              title={(bucket.packages ?? [])
+                                .map((p) => `${p.name} ${num(p.remaining)}`)
+                                .join("\n")}
+                            >
+                              <span className="text-muted-foreground">{expiryBucketLabel(bucket.day)}</span>
+                              <span className="tabular-nums font-medium">{num(bucket.total)}</span>
+                            </span>
+                          ))}
+                        </div>
+                      </div>
+                    </li>
+                  ))}
+                </ol>
+              )}
+            </div>
+          ) : !dirty && !error && draft.enabled && !scanning ? (
+            <p className="text-xs text-muted-foreground">{t("暂无有效快照，请扫描临期积分。")}</p>
+          ) : null}
+        </div>
+
+        <DialogFooter>
+          <Button variant="outline" size="sm" onClick={onClose}>{t("关闭")}</Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
   );
 }
 
@@ -443,6 +708,17 @@ export default function ApiProxyPage({
   const [st, setSt] = useState<ProxyStatus | null>(null);
   const [accounts, setAccounts] = useState<AccountMeta[]>([]);
   const [usage, setUsage] = useState<ProxyUsage | null>(null);
+  /** 临期积分优先：最近一次扫描结果（排行榜），以及扫描中状态。 */
+  const [expiryOpen, setExpiryOpen] = useState(false);
+  const [expiryResult, setExpiryResult] = useState<ExpiryPriorityScanResult | null>(null);
+  const [expiryScanning, setExpiryScanning] = useState(false);
+  const [expiryError, setExpiryError] = useState<string | null>(null);
+  const scanPending = useRef(false);
+  const previewEpoch = useRef(0);
+  /** 参与轮转账号池的「反代在用 / 下一个优选」两个标（只读预览，不触发扫描）。 */
+  const [preview, setExpiryPreview] = useState<ExpiryPriorityPreview | null>(null);
+  const [expiryPreviewLoading, setExpiryPreviewLoading] = useState(false);
+  const expiryEpoch = useRef(0);
   const [saving, setSaving] = useState(false);
   const [resettingUsage, setResettingUsage] = useState(false);
   const [clearOpen, setClearOpen] = useState(false);
@@ -450,17 +726,41 @@ export default function ApiProxyPage({
   const [msg, setMsg] = useState<{ type: "ok" | "err"; text: string } | null>(null);
   // 「获取模型ID」：拉一次模型列表，弹窗展示 + 一键复制
   const [models, setModels] = useState<ProxyModels | null>(null);
+  /** 当前选中的页签：配置 / 客户端连接 / 用量 */
+  const [tab, setTab] = useState<"settings" | "client" | "usage">("usage");
   const [modelsOpen, setModelsOpen] = useState(false);
+  const [modelSearch, setModelSearch] = useState("");
+  const [modelFilter, setModelFilter] = useState("all");
+  const [importModel, setImportModel] = useState("");
+  const [importPending, setImportPending] = useState(false);
+  const [saved, setSaved] = useState<{ edition: typeof edition; endpoint: ProxyEndpoint } | null>(null);
+  const savedEndpoint = saved?.edition === edition ? saved.endpoint : null;
+  const ep = cfg?.[edition];
+  const expiryCfg = ep?.expiry_priority ?? { enabled: false, deadline: "" };
+  const savedExpiry = savedEndpoint?.expiry_priority;
+  const deadline = expiryCfg.deadline?.trim() ?? "";
+  const threshold = expiryThreshold(expiryCfg.low_credit_threshold);
+  // 自选模式下清空名单并不等于选择所有账号，即使两者都用 [] 表示。
+  const expiryDirty = !savedEndpoint || !ep || (accountMode === "selected" && ep.accounts.length === 0) ||
+    !sameSelection(ep.accounts, savedEndpoint.accounts) || Boolean(savedExpiry?.enabled) !== expiryCfg.enabled ||
+    deadline !== (savedExpiry?.deadline?.trim() ?? "") || threshold !== expiryThreshold(savedExpiry?.low_credit_threshold);
+  const scanEndpoint = !expiryDirty && expiryCfg.enabled && validExpiryDeadline(deadline) ? savedEndpoint : null;
+  const expiryPreview = preview && savedEndpoint && !expiryDirty && matchesExpiry(preview, edition, savedEndpoint) ? preview : null;
+  const [modelsFailed, setModelsFailed] = useState(false);
+  const modelsEpoch = useRef(0);
   const [loadingModels, setLoadingModels] = useState(false);
   const [copied, setCopied] = useState<string | null>(null);
 
   useEffect(() => {
     lifecycle.current += 1;
     setCfg(null); setSt(null); setAccounts([]); setUsage(null); setMsg(null);
+    setExpiryResult(null); setExpiryScanning(false); setExpiryOpen(false); setExpiryPreview(null);
+    setExpiryPreviewLoading(false);
     setLoadErrors({}); setClearOpen(false);
+    setModels(null); setModelsOpen(false); setImportModel(""); setSaved(null); setCopied(null);
     void loadConfig(); void loadStatus(); void loadAccounts(); void loadUsage();
-    // 截图/演示用：?models=1 直接展开模型列表（和迁移页的 ?tab=import 一个路子）
-    if (params.get("models") === "1") void fetchModels();
+    // 后台静默预取模型倍率元数据（不弹窗、失败忽略），让用量列表也能直接显示估算倍率。
+    void fetchModels(params.get("models") === "1");
     // 🔴 依赖 `edition`，不能是空数组。
     //
     // 国内版与国际版是**同一个组件**（只换 `edition` prop）挂在两个路由上：
@@ -471,8 +771,82 @@ export default function ApiProxyPage({
     return () => { lifecycle.current += 1; };
   }, [edition]);
 
+  // 保存、切换版本或修改名单时终止旧的预览。轮询与手动刷新都只接受最后一次请求。
+  const refreshExpiryPreview = useCallback(async (manual = false) => {
+    if (!savedEndpoint || expiryDirty) return;
+    const run = ++previewEpoch.current;
+    setExpiryPreviewLoading(manual);
+    try {
+      const res = await api.getProxyExpiryPriorityPreview(edition);
+      if (run !== previewEpoch.current) return;
+      if (!matchesExpiry(res, edition, savedEndpoint)) throw new Error(t("临期设置或账号名单不匹配，请刷新页面。"));
+      setExpiryPreview(res);
+      if (manual) toast.success(t("刷新成功"));
+    } catch (e) {
+      if (run !== previewEpoch.current) return;
+      setExpiryPreview(null);
+      if (manual) toast.error(t("刷新失败"), { description: api.asError(e) });
+    } finally {
+      if (run === previewEpoch.current) setExpiryPreviewLoading(false);
+    }
+  }, [edition, savedEndpoint, expiryDirty]);
+
+  useLayoutEffect(() => {
+    setExpiryPreview(null);
+    setExpiryPreviewLoading(false);
+    const tick = () => {
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+      void refreshExpiryPreview();
+    };
+    tick();
+    const timer = window.setInterval(tick, 15_000);
+    if (typeof document !== "undefined") document.addEventListener("visibilitychange", tick);
+    return () => {
+      ++previewEpoch.current;
+      if (typeof window !== "undefined") window.clearInterval(timer);
+      if (typeof document !== "undefined") document.removeEventListener("visibilitychange", tick);
+    };
+  }, [refreshExpiryPreview]);
+
   function loadError(area: keyof typeof loadErrors, error?: unknown) {
     setLoadErrors((prev) => ({ ...prev, [area]: error === undefined ? undefined : api.asError(error) }));
+  }
+  /** 用量记录只有 uid/nickname：从本页已加载的账号元数据补上备注+脱敏手机号，找不到则原样回退。 */
+  function usageAccountLabel(uid: string, nickname?: string) {
+    const acc = editionAccounts.find((a) => (a.uid && a.uid === uid) || a.id === uid);
+    return acc ? displayName(acc) : nickname || uid.slice(0, 8);
+  }
+  const catalog = models?.editions.find(group => group.edition === edition);
+  const modelMetaById = catalog?.modelsMeta ?? {};
+  const routingDirty = JSON.stringify(ep?.model_routing) !== JSON.stringify(savedEndpoint?.model_routing);
+  const search = modelSearch.trim().toLowerCase();
+  const filteredModels = (catalog?.models ?? []).filter(id => {
+    const meta = modelMetaById[id];
+    if (search && ![id, meta?.name, meta?.alias_of].some(value => value?.toLowerCase().includes(search))) return false;
+    switch (modelFilter) {
+      case "cloud": return !meta?.local && !meta?.virtual;
+      case "local": return meta?.local;
+      case "virtual": return meta?.virtual;
+      case "free": return meta?.free;
+      case "tools": return meta?.supports_tool_call;
+      case "images": return meta?.supports_images;
+      case "reasoning": return meta?.supports_reasoning;
+      default: return true;
+    }
+  });
+  /** 冻结恢复时间：当天只显示 HH:mm，同年跨天补 MM-DD，跨年补完整日期。 */
+  function formatResumeTime(ms: number) {
+    const d = new Date(ms);
+    const now = new Date();
+    const pad = (n: number) => String(n).padStart(2, "0");
+    const clock = `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+    const sameYear = d.getFullYear() === now.getFullYear();
+    if (!sameYear) return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${clock}`;
+    const sameDay = d.getMonth() === now.getMonth() && d.getDate() === now.getDate();
+    return sameDay ? clock : `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${clock}`;
+  }
+  function isFreeModel(id: string) {
+    return modelMetaById[id]?.free === true;
   }
   async function loadConfig() {
     const run = ++configEpoch.current, life = lifecycle.current;
@@ -480,6 +854,7 @@ export default function ApiProxyPage({
       const c = await api.getProxyConfig(true);
       if (life !== lifecycle.current || run !== configEpoch.current) return;
       setCfg({ ...c, domestic: endpointDraft(c.domestic), international: endpointDraft(c.international) });
+      setSaved({ edition, endpoint: c[edition] });
       setAccountMode(c[edition].accounts.length ? "selected" : "all");
       setUpstreamDirty(false); loadError("config");
     } catch (e) { if (life === lifecycle.current && run === configEpoch.current) loadError("config", e); }
@@ -489,7 +864,9 @@ export default function ApiProxyPage({
     try {
       const value = await api.getProxyStatus();
       if (life === lifecycle.current && run === statusEpoch.current) { setSt(value); loadError("status"); }
-    } catch (e) { if (life === lifecycle.current && run === statusEpoch.current) loadError("status", e); }
+    } catch (e) {
+      if (life === lifecycle.current && run === statusEpoch.current) { setSt(null); loadError("status", e); }
+    }
   }
   async function loadAccounts() {
     const run = ++accountsEpoch.current, life = lifecycle.current;
@@ -517,9 +894,27 @@ export default function ApiProxyPage({
       if (accountMode === "selected" && !cfg[edition].accounts.length) {
         throw new Error(t("自选模式下至少选择一个账号，或明确切换为全部账号"));
       }
-      const draft = cfg[edition];
+      const { expiry_priority: priority, ...draft } = cfg[edition];
+      const routing = draft.model_routing;
+      if (routing?.mode === "local" && !routing.ollama && !routing.lmstudio) {
+        throw new Error(t("纯本地模式请至少启用一项本机服务"));
+      }
+      // 临期优先：老配置里可能没有这个字段；只有草稿本来就有才归一化写回，避免给旧配置硬塞默认字段。
+      const expiryPriority = priority
+        ? {
+            enabled: Boolean(priority.enabled),
+            deadline,
+            ...(priority.low_credit_threshold === undefined ? {} : { low_credit_threshold: threshold }),
+          }
+        : null;
+      if (!Number.isFinite(threshold)) throw new Error(t("积分包余额阈值必须是非负数"));
+      if (expiryPriority?.enabled && !validExpiryDeadline(deadline)) {
+        throw new Error(t("已开启临期优先，请先选择截止日（YYYY-MM-DD）"));
+      }
       const snapshot: ProxyEndpoint = {
-        ...draft, listen: normalizedListen(draft.listen, edition),
+        ...draft,
+        ...(expiryPriority ? { expiry_priority: expiryPriority } : {}),
+        listen: normalizedListen(draft.listen, edition),
         accounts: accountMode === "all" ? [] : [...draft.accounts],
         aliases: parseAliases(draft.aliases), extra_models: parseModels(draft.extra_models),
         api_keys: draft.api_keys.map((key) => ({ ...key, models: parseModels(key.models) })),
@@ -530,7 +925,12 @@ export default function ApiProxyPage({
       if (life !== lifecycle.current) return;
       const outcome = res.endpoints?.find((ep) => ep.edition === edition);
       if (!res.ok || !outcome) throw new Error(t("保存结果缺少当前版本的生效状态，请刷新状态确认"));
-      setCfg((prev) => prev ? { ...prev, [edition]: endpointDraft(snapshot) } : prev);
+      const applied = { ...snapshot, listen: res.listen ?? snapshot.listen, importRevision: res.importRevision };
+      setCfg((prev) => prev ? { ...prev, [edition]: endpointDraft(applied) } : prev);
+      setSaved({ edition, endpoint: applied });
+      setImportModel("");
+      setModels(null);
+      void fetchModels(false);
       setUpstreamDirty(false);
       const failed = res.endpoints.filter((ep) => !ep.ok);
       if (failed.length) {
@@ -553,18 +953,30 @@ export default function ApiProxyPage({
   }
 
   /** 拉一次可用模型列表：优先问本机反代，拿不到再直连上游。 */
-  async function fetchModels() {
+  async function fetchModels(open = true) {
+    const run = ++modelsEpoch.current, life = lifecycle.current;
+    const current = () => life === lifecycle.current && run === modelsEpoch.current;
     setLoadingModels(true);
-    setMsg(null);
+    setModelsFailed(false);
+    if (open) setMsg(null);
     try {
       // 只拉本页这一版的模型 —— 另一版的模型在这个入口上用不了，列出来只会误导。
       const res = await api.getProxyModels(edition);
+      if (!current()) return;
       setModels(res);
-      setModelsOpen(true);
+      setModelsFailed(!!res.editions.find(group => group.edition === edition)?.error);
+      if (open) {
+        setModelSearch("");
+        setModelFilter("all");
+        setModelsOpen(true);
+      }
     } catch (e) {
-      setMsg({ type: "err", text: api.asError(e) });
+      if (!current()) return;
+      setModels(null);
+      setModelsFailed(true);
+      if (open) setMsg({ type: "err", text: api.asError(e) });
     } finally {
-      setLoadingModels(false);
+      if (current()) setLoadingModels(false);
     }
   }
 
@@ -579,9 +991,8 @@ export default function ApiProxyPage({
   }
 
   const label = edition === "domestic" ? "国内版" : "国际版";
-  /** 本页服务的那一个入口。 */
-  const ep = cfg?.[edition];
   const epStatus = st?.endpoints.find((e) => e.edition === edition);
+  const desktopImport = api.isDesktop() && !api.isDemoMode();
   /** 本页只关心**这一版**的账号 —— 另一版的号在这个入口上根本用不了。 */
   const editionAccounts = accounts.filter((a) => (a.edition ?? "domestic") === edition);
   const allAccounts = accountMode === "all";
@@ -607,6 +1018,69 @@ export default function ApiProxyPage({
         : prev,
     );
   }
+
+  // 快照读取和手动扫描共用请求序号，慢读取不能覆盖新扫描。关闭、改动或切版也使旧请求失效。
+  useLayoutEffect(() => {
+    setExpiryError(null);
+    setExpiryScanning(false);
+    if (!scanEndpoint) setExpiryResult(null);
+    if (!expiryOpen || !scanEndpoint) return;
+    const run = ++expiryEpoch.current;
+    void api.getProxyExpiryPrioritySnapshot(edition, deadline).then((result) => {
+      if (run !== expiryEpoch.current) return;
+      if (result && !matchesExpiry(result, edition, scanEndpoint)) {
+        setExpiryResult(null);
+        throw new Error(t("临期设置或账号名单不匹配，请刷新页面。"));
+      }
+      setExpiryResult(result);
+    }).catch((e) => {
+      if (run === expiryEpoch.current) setExpiryError(t("读取快照失败：{p0}", { p0: api.asError(e) }));
+    });
+    return () => {
+      ++expiryEpoch.current;
+      scanPending.current = false;
+    };
+  }, [expiryOpen, scanEndpoint, edition, deadline]);
+
+  // 即使弹窗一直开着，也不能把超过 5 分钟的旧榜当作有效快照。
+  useEffect(() => {
+    if (!expiryResult) return;
+    const remaining = snapshotExpiresAt(expiryResult) - Date.now();
+    const timer = window.setTimeout(() => {
+      setExpiryResult((prev) => prev === expiryResult ? null : prev);
+    }, Math.max(0, remaining));
+    return () => window.clearTimeout(timer);
+  }, [expiryResult]);
+
+  async function scanExpiryPriority() {
+    if (!expiryOpen || !scanEndpoint || busyRef.current || scanPending.current) return;
+    const run = ++expiryEpoch.current;
+    scanPending.current = true;
+    setExpiryScanning(true);
+    setExpiryError(null);
+    try {
+      const result = await api.scanProxyExpiryPriority(edition, deadline, scanEndpoint.accounts, threshold);
+      if (run !== expiryEpoch.current) return;
+      if (!matchesExpiry(result, edition, scanEndpoint)) throw new Error(t("临期设置或账号名单不匹配，请刷新页面。"));
+      setExpiryResult(result);
+      void refreshExpiryPreview();
+    } catch (e) {
+      if (run === expiryEpoch.current) setExpiryError(t("扫描失败，快照未更新：{p0}", { p0: api.asError(e) }));
+    } finally {
+      if (run === expiryEpoch.current) {
+        scanPending.current = false;
+        setExpiryScanning(false);
+      }
+    }
+  }
+
+  const expiryButton = (
+    <Button variant={expiryCfg.enabled ? "default" : "outline"} size="sm" className="h-8" disabled={busy}
+      onClick={() => setExpiryOpen(true)} title={t("指定截止日前到期的积分优先使用（点此设置截止日并扫描）")}>
+      <CalendarClock className="size-3.5" />
+      {t("临期优先")}
+    </Button>
+  );
 
   function setUpstreamProxy(value: string) {
     if (busyRef.current) return;
@@ -662,6 +1136,14 @@ export default function ApiProxyPage({
         </Alert>
       ) : null)}
 
+      <Tabs value={tab} onValueChange={(v) => setTab(v as "settings" | "client" | "usage")} className="gap-4">
+        <TabsList>
+          <TabsTrigger value="usage">{t("用量")}</TabsTrigger>
+          <TabsTrigger value="settings">{t("配置")}</TabsTrigger>
+          <TabsTrigger value="client">{t("客户端连接")}</TabsTrigger>
+        </TabsList>
+
+        <TabsContent value="settings">
       <Card className="min-w-0 gap-0 overflow-hidden rounded-xl py-0 shadow-none">
         <CardContent className="space-y-0 p-0">
           {cfg ? (
@@ -673,6 +1155,16 @@ export default function ApiProxyPage({
                 endpoint={cfg[edition]}
                 status={epStatus}
                 onChange={patchEndpoint}
+              />
+              <ModelCenter
+                routing={cfg[edition].model_routing}
+                catalog={catalog}
+                busy={busy}
+                loading={loadingModels}
+                failed={modelsFailed}
+                dirty={routingDirty}
+                onChange={model_routing => patchEndpoint({ model_routing })}
+                onBrowse={() => void fetchModels()}
               />
 
               {/* 出网代理：反代请求上游时走它。留空 = 直连（且不跟随系统环境变量代理）。
@@ -716,6 +1208,7 @@ export default function ApiProxyPage({
                     {t("关闭后按分组挑选；建议给桌面端留 1~2 个号不参与反代")}
                   </p>
                 </div>
+                {allAccounts && expiryButton}
                 <Switch
                   disabled={busy}
                   id="proxy-all"
@@ -727,20 +1220,36 @@ export default function ApiProxyPage({
 
               {!allAccounts ? (
                 <div className="mx-4 my-3 space-y-3 sm:mx-5">
-                  <div className="flex items-center justify-between gap-3">
+                  <div className="flex flex-wrap items-center justify-between gap-3">
                     <div className="text-xs text-muted-foreground">
-                      {t("参与轮转")} <span className="font-medium text-foreground">{ep?.accounts.length ?? 0}</span> / {editionAccounts.length} 个账号
+                      {t("参与轮转")} <span className="font-medium text-foreground">{ep?.accounts.length ?? 0}</span> / {editionAccounts.length}
                     </div>
-                    <Button
-                      variant="outline"
-                      size="sm"
-                      className="h-8"
-                      onClick={selectProxyGroup}
-                      disabled={busy || !editionAccounts.some((a) => a.group === "proxy")}
-                    >
-                      <Users className="size-3.5" />
-                      {t("只选「反代API」分组")}
-                    </Button>
+                    <div className="flex flex-wrap items-center gap-2">
+                      {expiryButton}
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        className="h-8"
+                        onClick={selectProxyGroup}
+                        disabled={busy || !editionAccounts.some((a) => a.group === "proxy")}
+                      >
+                        <Users className="size-3.5" />
+                        {t("只选「反代API」分组")}
+                      </Button>
+                      {expiryCfg.enabled ? (
+                        <Button
+                          variant="outline"
+                          size="icon"
+                          className="size-8"
+                          onClick={() => void refreshExpiryPreview(true)}
+                          disabled={busy || expiryDirty || expiryPreviewLoading}
+                          title={t("刷新「反代在用 / 下一个优选」标识")}
+                          aria-label={t("刷新选中状态标识")}
+                        >
+                          <RefreshCw className={cn("size-3.5", expiryPreviewLoading && "animate-spin")} />
+                        </Button>
+                      ) : null}
+                    </div>
                   </div>
 
                   {groups.map((g) => (
@@ -752,24 +1261,86 @@ export default function ApiProxyPage({
                       <div className="divide-y divide-border/40">
                         {g.items.map((a) => {
                           const uid = a.uid ?? "";
+                          const activeModels =
+                            expiryPreview?.active
+                              ?.filter((x) => x.uid === uid)
+                              .map((x) => x.model) ?? [];
+                          const frozenList = expiryPreview?.frozen?.[uid] ?? [];
+                          const frozenNames = new Set(frozenList.map((f) => f.model));
+                          const modelChips: {
+                            key: string;
+                            model: string;
+                            frozen: ExpiryPriorityFrozenModel | null;
+                          }[] = [
+                            ...activeModels
+                              .filter((m) => !frozenNames.has(m))
+                              .map((m) => ({ key: `active-${m}`, model: m, frozen: null })),
+                            ...frozenList.map((f) => ({ key: `frozen-${f.model}`, model: f.model, frozen: f })),
+                          ];
                           return (
                             <div key={a.id} className="flex items-center justify-between gap-3 px-3 py-2">
-                              <div className="min-w-0 flex-1">
-                                <div className="flex items-center gap-1.5">
-                                  <span className="truncate text-[13px] leading-4">
-                                    {a.nickname || a.email || uid}
-                                  </span>
-                                  {!g.byEdition ? (
-                                    <Badge
-                                      variant="secondary"
-                                      className="h-4 shrink-0 border-0 px-1 text-[10px] leading-4"
-                                    >
-                                      {editionLabelOf(a)}
-                                    </Badge>
+                              <div className="flex min-w-0 flex-1 items-center justify-between gap-3">
+                                <div className="min-w-0 flex-1">
+                                  <div className="flex items-center gap-1.5">
+                                    <span className="truncate text-[13px] leading-4">
+                                      {displayName(a)}
+                                    </span>
+                                    {!g.byEdition ? (
+                                      <Badge
+                                        variant="secondary"
+                                        className="h-4 shrink-0 border-0 px-1 text-[10px] leading-4"
+                                      >
+                                        {editionLabelOf(a)}
+                                      </Badge>
+                                    ) : null}
+                                  </div>
+                                  {a.needsRelogin ? (
+                                    <div className="text-xs text-amber-600">{t("需要重新登录，不会参与")}</div>
                                   ) : null}
                                 </div>
-                                {a.needsRelogin ? (
-                                  <div className="text-xs text-amber-600">{t("需要重新登录，不会参与")}</div>
+                                {modelChips.length > 0 ||
+                                (expiryPreview?.enabled === true && uid && uid === expiryPreview.next_uid) ? (
+                                  <div className="flex shrink-0 flex-col items-start gap-0.5">
+                                    {expiryPreview?.enabled === true && uid && uid === expiryPreview.next_uid ? (
+                                      <Badge
+                                        variant="secondary"
+                                        className="h-4 shrink-0 gap-0.5 border-0 bg-amber-500/15 px-1 text-[10px] leading-4 text-amber-800 dark:text-amber-300"
+                                        title={t("临期优先快照下，下一个新会话预计优先选用此账号（已排除所有在用账号）")}
+                                      >
+                                        <ArrowRight className="size-2.5" />
+                                        {t("下一个优选")}
+                                      </Badge>
+                                    ) : null}
+                                    {modelChips.map((c) => (
+                                      <span key={c.key} className="inline-flex shrink-0 items-center">
+                                        {c.frozen ? (
+                                          (() => {
+                                            const resumeAt =
+                                              c.frozen.resumeAtMs ?? Date.now() + c.frozen.remainingMs;
+                                            return (
+                                              <span
+                                                className="rounded bg-rose-500/10 px-1 text-[11px] leading-4 text-rose-700 dark:text-rose-300"
+                                                title={t("该模型用量已用满，预计 {p0} 恢复", {
+                                                  p0: new Date(resumeAt).toLocaleString(getLang()),
+                                                })}
+                                              >
+                                                [{c.model}] · {formatResumeTime(resumeAt)} {t("恢复")}
+                                              </span>
+                                            );
+                                          })()
+                                        ) : (
+                                          <span
+                                            className="rounded bg-emerald-500/10 px-1 text-[11px] leading-4 text-emerald-700 dark:text-emerald-300"
+                                            title={t("该入口最近 {p0} 秒内反代请求正在使用此模型", {
+                                              p0: Math.round((expiryPreview?.active_window_ms ?? 90_000) / 1000),
+                                            })}
+                                          >
+                                            [{c.model}]
+                                          </span>
+                                        )}
+                                      </span>
+                                    ))}
+                                  </div>
                                 ) : null}
                               </div>
                               <Switch
@@ -784,7 +1355,7 @@ export default function ApiProxyPage({
                         {g.items.length === 0 ? (
                           <div className="px-3 py-2 text-xs text-muted-foreground/70">
                             {g.byEdition
-                              ? t("账号库里没有这一档的号 —— 它那套模型也拉不到")
+                              ? t("当前版本没有云端账号。本机模型无需云端账号。")
                               : t("没有账号")}
                           </div>
                         ) : null}
@@ -810,7 +1381,7 @@ export default function ApiProxyPage({
                     variant="outline"
                     size="sm"
                     onClick={() => void fetchModels()}
-                    disabled={busy || loadingModels}
+                    disabled={busy || loadingModels || routingDirty}
                     title={t("拉一次可用模型列表，客户端 model 字段照着填")}
                   >
                     {loadingModels ? (
@@ -839,8 +1410,29 @@ export default function ApiProxyPage({
           ) : null}
         </CardContent>
       </Card>
+        </TabsContent>
 
-      <section className="mt-4" aria-labelledby={`proxy-client-settings-${edition}`}>
+        {/* Preserve the selected model and the in-flight write guard across tab switches. */}
+        <TabsContent value="client" forceMount hidden={tab !== "client"} className="space-y-4">
+          {savedEndpoint && ep && (
+            <AgentImport
+              key={JSON.stringify([edition, savedEndpoint.importRevision])}
+              edition={edition}
+              endpoint={savedEndpoint}
+              catalog={catalog}
+              selected={importModel}
+              setSelected={setImportModel}
+              pending={importPending}
+              setPending={setImportPending}
+              running={!!epStatus?.running && epStatus.listen === savedEndpoint.listen && savedEndpoint.enabled}
+              dirty={busy || upstreamDirty || (!allAccounts && !ep.accounts.length) || JSON.stringify(ep) !== JSON.stringify(endpointDraft(savedEndpoint))}
+              loading={loadingModels}
+              refresh={() => { void fetchModels(false); void loadStatus(); }}
+              configure={() => setTab("settings")}
+            />
+          )}
+          {modelsFailed && <p role="alert" className="text-xs text-destructive">{t("获取模型失败，请刷新模型。")}</p>}
+      <section aria-labelledby={`proxy-client-settings-${edition}`}>
         <Card className="min-w-0 rounded-xl shadow-none">
           <CardContent className="p-4 sm:p-5">
             <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
@@ -889,8 +1481,10 @@ export default function ApiProxyPage({
           </CardContent>
         </Card>
       </section>
+        </TabsContent>
 
-      <section className="mt-8" aria-labelledby="proxy-usage-title">
+        <TabsContent value="usage">
+      <section aria-labelledby="proxy-usage-title">
         <div className="mb-3 flex items-center justify-between gap-3">
           <div>
             <h2 id="proxy-usage-title" className="text-base font-semibold tracking-tight">{t("反代用量")}</h2>
@@ -936,13 +1530,15 @@ export default function ApiProxyPage({
 
             {Object.keys(usage.byAccount ?? {}).length > 0 ? (
               <div className="mt-4 overflow-hidden rounded-xl border border-border">
-                <div className="flex items-center justify-between gap-3 border-b border-border/50 bg-muted/40 px-3 py-1.5 text-xs text-muted-foreground">
+                <div className={`${USAGE_GRID} border-b border-border/50 bg-muted/40 px-3 py-1.5 text-xs text-muted-foreground`}>
                   <span>{t("按账号")}</span>
-                  <span>{t("请求数 · 输入/输出 tokens")}</span>
+                  <span className="text-right">{t("请求数")}</span>
+                  <span className="text-right">{t("输入 tokens")}</span>
+                  <span className="text-right">{t("输出 tokens")}</span>
                 </div>
                 <div className="divide-y divide-border/40">
                   {Object.entries(usage.byAccount).map(([uid, b]) =>
-                    bucketRow(b.nickname || uid.slice(0, 8), b),
+                    bucketRow(uid, usageAccountLabel(uid, b.nickname), b),
                   )}
                 </div>
               </div>
@@ -950,27 +1546,36 @@ export default function ApiProxyPage({
 
             {Object.keys(usage.byModel ?? {}).length > 0 ? (
               <div className="mt-3 overflow-hidden rounded-xl border border-border">
-                <div className="flex items-center justify-between gap-3 border-b border-border/50 bg-muted/40 px-3 py-1.5 text-xs text-muted-foreground">
+                <div className={`${USAGE_GRID} border-b border-border/50 bg-muted/40 px-3 py-1.5 text-xs text-muted-foreground`}>
                   <span>{t("按模型")}</span>
-                  <span>{t("请求数 · 输入/输出 tokens")}</span>
+                  <span className="text-right">{t("请求数")}</span>
+                  <span className="text-right">{t("输入 tokens")}</span>
+                  <span className="text-right">{t("输出 tokens")}</span>
                 </div>
                 <div className="divide-y divide-border/40">
-                  {Object.entries(usage.byModel).map(([m, b]) => bucketRow(m, b))}
+                  {Object.entries(usage.byModel).map(([m, b]) =>
+                    bucketRow(m, m, b, <CreditTag meta={modelMetaById[m]} fallbackFree={isFreeModel(m)} />),
+                  )}
                 </div>
               </div>
             ) : null}
 
             {(usage.recent ?? []).length > 0 ? (
               <div className="mt-3 overflow-hidden rounded-xl border border-border">
-                <div className="border-b border-border/50 bg-muted/40 px-3 py-1.5 text-xs text-muted-foreground">
-                  最近 {Math.min((usage.recent ?? []).length, 8)} 条
+                <div className={`${USAGE_GRID} border-b border-border/50 bg-muted/40 px-3 py-1.5 text-xs text-muted-foreground`}>
+                  <span>{t("最近 {p0} 条", { p0: Math.min((usage.recent ?? []).length, 8) })}</span>
+                  <span />
+                  <span className="text-right">{t("输入 tokens")}</span>
+                  <span className="text-right">{t("输出 tokens")}</span>
                 </div>
                 <div className="divide-y divide-border/40">
                   {(usage.recent ?? []).slice(0, 8).map((r, i) => (
-                    <div key={`${r.ts}-${i}`} className="flex items-center justify-between gap-3 px-3 py-2 text-[13px]">
-                      <div className="min-w-0 flex-1">
+                    <div key={`${r.ts}-${i}`} className={`${USAGE_GRID} px-3 py-2 text-[13px]`}>
+                      <div className="min-w-0">
                         <div className="truncate">
-                          {r.nickname || r.uid.slice(0, 8)} · {r.model}
+                          {usageAccountLabel(r.uid, r.nickname)} · {r.model}
+                          {" "}
+                          <CreditTag meta={modelMetaById[r.model]} fallbackFree={isFreeModel(r.model)} />
                           {r.stream ? t(" · 流式") : ""}
                           {r.ok ? "" : t(" · 失败")}
                         </div>
@@ -978,9 +1583,9 @@ export default function ApiProxyPage({
                           {new Date(r.ts).toLocaleString("zh-CN")}
                         </div>
                       </div>
-                      <span className="shrink-0 tabular-nums text-muted-foreground">
-                        {num(r.promptTokens)} / {num(r.completionTokens)}
-                      </span>
+                      <span />
+                      <span className="text-right tabular-nums text-muted-foreground">{num(r.promptTokens)}</span>
+                      <span className="text-right tabular-nums text-muted-foreground">{num(r.completionTokens)}</span>
                     </div>
                   ))}
                 </div>
@@ -993,6 +1598,8 @@ export default function ApiProxyPage({
           </div>
         )}
       </section>
+        </TabsContent>
+      </Tabs>
 
       <p className="mt-6 px-1 text-xs leading-5 text-muted-foreground/70">
         {t("提示：如果开了梯子（系统代理），客户端连 127.0.0.1 失败时先设置")} <code className="rounded bg-muted px-1">no_proxy=127.0.0.1,localhost</code>。
@@ -1013,57 +1620,84 @@ export default function ApiProxyPage({
         </Dialog>
       ) : null}
 
+      {expiryOpen && savedEndpoint ? (
+        <ExpiryPriorityDialog
+          onClose={() => setExpiryOpen(false)}
+          edition={edition}
+          draft={expiryCfg}
+          dirty={expiryDirty}
+          busy={busy}
+          result={scanEndpoint && expiryResult && matchesExpiry(expiryResult, edition, scanEndpoint) &&
+            Date.now() < snapshotExpiresAt(expiryResult) ? expiryResult : null}
+          scanning={expiryScanning}
+          error={expiryError}
+          onChange={(patch) => patchEndpoint({ expiry_priority: { ...expiryCfg, ...patch } })}
+          onScan={() => void scanExpiryPriority()}
+          accounts={editionAccounts}
+        />
+      ) : null}
+
       <Dialog open={modelsOpen} onOpenChange={setModelsOpen}>
-        <DialogContent className="max-w-2xl">
-          <DialogHeader>
-            <DialogTitle>{t("可用模型 ID（按版本分开）")}</DialogTitle>
+        <DialogContent className="max-h-[calc(100dvh-2rem)] min-w-0 overflow-y-auto p-4 sm:max-w-2xl sm:p-6">
+          <DialogHeader className="pr-6 text-left">
+            <DialogTitle>{t("{edition}可用模型 ID", { edition: t(label) })}</DialogTitle>
             <DialogDescription>
-              国内版和国际版是两套上游，模型列表不一样，所以分档列。客户端里的{" "}
-              <code className="rounded bg-muted px-1">model</code> 字段填下面任意一个 ——
-              反代会按这个 ID 自动挑对应版本的账号。
+              {t("只显示当前入口的模型。复制 ID 后，填入客户端的 model 字段。")}
             </DialogDescription>
           </DialogHeader>
 
-          <div className="max-h-[52vh] space-y-3 overflow-y-auto">
-            {(models?.editions ?? []).map((g) => (
-              <div key={g.edition} className="overflow-hidden rounded-lg border border-border/60">
+          <div className="flex min-w-0 flex-wrap gap-2">
+            <Input className="min-w-0 flex-1 basis-36" value={modelSearch} disabled={busy}
+              aria-label={t("搜索模型")} placeholder={t("搜索模型")} onChange={event => setModelSearch(event.target.value)} />
+            <select className="h-9 max-w-full rounded-md border border-input bg-background px-2 text-sm"
+              aria-label={t("筛选模型")} value={modelFilter} onChange={event => setModelFilter(event.target.value)}>
+              <option value="all">{t("全部模型")}</option>
+              <option value="local">{t("本机模型")}</option>
+              <option value="cloud">{t("云端模型")}</option>
+              <option value="virtual">{t("虚拟入口")}</option>
+              <option value="free">{t("零价模型")}</option>
+              <option value="tools">{t("工具调用")}</option>
+              <option value="images">{t("图片理解")}</option>
+              <option value="reasoning">{t("推理能力")}</option>
+            </select>
+          </div>
+          <div className="max-h-[52vh] min-w-0 overflow-y-auto">
+            {catalog ? (
+              <div className="overflow-hidden rounded-lg border border-border/60">
                 <div className="flex items-center justify-between gap-2 border-b border-border/40 bg-muted/40 px-3 py-1.5">
-                  <span className="text-xs font-medium text-muted-foreground">
-                    {g.label}
-                    {g.source ? ` · ${g.source}` : ""}
+                  <span className="truncate text-xs font-medium text-muted-foreground">
+                    {catalog.source || t(label)}
                   </span>
-                  <div className="flex items-center gap-2">
-                    <span className="text-xs text-muted-foreground/60">{g.models.length} 个</span>
-                    {g.models.length > 0 ? (
-                      <Button
-                        variant="ghost"
-                        size="sm"
-                        className="h-6 px-1.5 text-[11px]"
-                        onClick={() => void copyText(g.models.join("\n"), `__all__${g.edition}`)}
-                      >
-                        {copied === `__all__${g.edition}` ? (
-                          <Check className="size-3" />
-                        ) : (
-                          <Copy className="size-3" />
-                        )}
-                        复制
-                      </Button>
-                    ) : null}
-                  </div>
+                  <span role="status" className="shrink-0 text-xs text-muted-foreground">{t("{p0} 个模型", { p0: filteredModels.length })}</span>
                 </div>
-                {g.models.length > 0 ? (
+                {filteredModels.length > 0 ? (
                   <div className="divide-y divide-border/40">
-                    {g.models.map((id) => (
-                      <div key={`${g.edition}-${id}`} className="flex items-center justify-between gap-3 px-3 py-2">
-                        <code className="min-w-0 flex-1 truncate text-[13px]">{id}</code>
+                    {filteredModels.map((id) => (
+                      <div key={id} className="flex flex-wrap items-center justify-end gap-2 px-3 py-2">
+                        <span className="flex min-w-0 flex-1 basis-40 flex-wrap items-center gap-1.5">
+                          <code className="min-w-0 break-all text-[13px]">{id}</code>
+                          <CreditTag meta={catalog.modelsMeta?.[id]} fallbackFree={isFreeModel(id)} />
+                          <span className="basis-full break-all text-xs text-muted-foreground">{[
+                            modelMetaById[id]?.local ? t("本机模型") : modelMetaById[id]?.virtual ? t("虚拟入口") : t("云端模型"),
+                            modelMetaById[id]?.alias_of,
+                            modelMetaById[id]?.supports_tool_call && t("工具调用"),
+                            modelMetaById[id]?.supports_images && t("图片理解"),
+                            modelMetaById[id]?.supports_reasoning && t("推理能力"),
+                          ].filter(Boolean).join(" · ")}</span>
+                        </span>
+                        {desktopImport && <Button variant="outline" size="sm" className="h-7 px-2 text-xs" disabled={!savedEndpoint || importPending}
+                          aria-label={t("导入 {model} 到 Agent", { model: id })}
+                          onClick={() => { setImportModel(id); setModelsOpen(false); setTab("client"); }}>
+                          {t("导入到 Agent")}
+                        </Button>}
                         <Button
                           variant="ghost"
                           size="sm"
                           className="h-7 shrink-0 px-2"
-                          onClick={() => void copyText(id, `${g.edition}-${id}`)}
+                          onClick={() => void copyText(id, `${edition}-${id}`)}
                           aria-label={t("复制 {p0}", { p0: (id) })}
                         >
-                          {copied === `${g.edition}-${id}` ? (
+                          {copied === `${edition}-${id}` ? (
                             <Check className="size-3.5" />
                           ) : (
                             <Copy className="size-3.5" />
@@ -1074,33 +1708,33 @@ export default function ApiProxyPage({
                   </div>
                 ) : (
                   <div className="px-3 py-2.5 text-xs leading-5 text-amber-600">
-                    {g.error ?? t("没拉到")}
+                    {catalog.error ?? t("没有匹配的模型")}
                   </div>
                 )}
-                {g.sourceUrl ? (
+                {catalog.sourceUrl ? (
                   <div className="border-t border-border/40 px-3 py-1.5 text-[11px] text-muted-foreground/70">
-                    {t("数据来自")} <code className="break-all">{g.sourceUrl}</code>
+                    {t("数据来自")} <code className="break-all">{catalog.sourceUrl}</code>
                   </div>
                 ) : null}
               </div>
-            ))}
-            {models && (models.editions?.length ?? 0) === 0 ? (
+            ) : models ? (
               <div className="px-3 py-2 text-xs text-muted-foreground">{t("没有拉到任何模型。")}</div>
             ) : null}
           </div>
 
-          <p className="text-xs leading-5 text-muted-foreground">
-            {t("列表外的 ID 也能直接发（上游支持就行）。两版都会各问一次上游，所以国际版账号缺失时那一档会标出原因。")}
-          </p>
+          {desktopImport && <p className="text-xs leading-5 text-muted-foreground">
+            {t("选择模型后，在客户端连接中确认 Agent 和 Key。")}
+          </p>}
 
           <DialogFooter>
             <Button
               variant="outline"
               size="sm"
-              onClick={() => void copyText((models?.models ?? []).join("\n"), "__all__")}
+              disabled={!filteredModels.length}
+              onClick={() => void copyText(filteredModels.join("\n"), "__all__")}
             >
               {copied === "__all__" ? <Check className="size-3.5" /> : <Copy className="size-3.5" />}
-              复制全部（两版并集）
+              {search || modelFilter !== "all" ? t("复制筛选结果") : t("复制全部")}
             </Button>
             <Button size="sm" onClick={() => setModelsOpen(false)}>
               {t("关闭")}

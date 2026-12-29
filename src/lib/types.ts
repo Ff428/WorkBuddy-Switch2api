@@ -28,6 +28,8 @@ export interface AccountMeta {
   needsReloginReason: string | null;
   /** 上游已明确吊销会话（12153 refresh token revoked），不是本地自然过期。 */
   sessionRevoked?: boolean;
+  /** API 刷新凭据已被拒绝，桌面快照仍独立保留。 */
+  apiRefreshRejected?: boolean;
   /** 凭据为加密信封（只能切换客户端）—— 中性能力边界，不是故障。 */
   credentialsEncrypted?: boolean;
   /** 账号分组："desktop"=桌面端 / "proxy"=反代API / 缺失=未分组 */
@@ -35,6 +37,11 @@ export interface AccountMeta {
   /** 客户端版本："domestic"=国内版（缺失时视为国内版）/ "international"=国际版 */
   edition?: string | null;
 }
+
+export type AccountRefreshResult = AccountMeta & {
+  /** 旧版宿主没有此字段，不能按成功处理。 */
+  refreshUpdated?: boolean;
+};
 
 /** 客户端版本的展示文案与进程名。 */
 export const EDITIONS = [
@@ -93,6 +100,12 @@ export interface AppStatus {
   currentInternational: CurrentAccount | null;
   appPath: string;
   version: string;
+  rateLimits?: RateLimitEntry[];
+}
+
+export interface RateLimitEntry {
+  model: string;
+  resetAt: number;
 }
 
 export interface OAuthStartResult {
@@ -229,7 +242,18 @@ export interface ProxyApiKey {
 
 /** OpenAI 兼容反代的配置。 */
 /** 一个版本的接入点：开关、监听地址、API Key、账号名单**全部独立**。 */
+export interface ModelRouting {
+  mode: "cloud" | "local" | "smart";
+  free_only: boolean;
+  ollama: boolean;
+  lmstudio: boolean;
+  local_model: string;
+}
+
 export interface ProxyEndpoint {
+  model_routing?: ModelRouting;
+  /** Desktop-only change detector for model imports. */
+  importRevision?: string;
   enabled: boolean;
   /** `host:port`。 */
   listen: string;
@@ -255,6 +279,101 @@ export interface ProxyEndpoint {
   aliases?: Record<string, string>;
   /** 积分保护阈值：账号剩余积分 ≤ 该值时不派发（0 = 关闭）。余额取本地观察快照。 */
   min_credits?: number;
+  /**
+   * 临期积分优先：打开后，首次分配的轮转顺序改为「最先到期的桶 → 桶内临期总量降序」。
+   * 只改轮转兜底，不动会话粘性、健康过滤与积分保护；快照缺失/过期时回退匀速轮转。
+   */
+  expiry_priority?: ProxyExpiryPriorityConfig;
+}
+
+export const DEFAULT_EXPIRY_THRESHOLD = 50;
+export const EXPIRY_SNAPSHOT_TTL_MS = 5 * 60 * 1000;
+
+/** 临期积分优先配置（随反代入口一起保存）。 */
+export interface ProxyExpiryPriorityConfig {
+  /** 是否开启临期优先。默认 false。 */
+  enabled: boolean;
+  /** 截止日 `YYYY-MM-DD`（按 Asia/Shanghai 自然日结束时刻计）。 */
+  deadline: string;
+  /** 只计入剩余积分严格大于该值的单个资源包（默认 50，0 表示计入所有正余额）。 */
+  low_credit_threshold?: number;
+}
+
+/** 一个临期积分资源包（仅用于临期榜展示）。 */
+export interface ExpiryPriorityPackage {
+  name: string;
+  remaining: number;
+  expire_at: number;
+}
+
+/** 某个账号的临期摘要：按到期日（Asia/Shanghai 自然日）分桶，桶内再按总量排序。 */
+export interface ExpiryPriorityBucket {
+  /** 该桶对应的自然日 0 点（毫秒时间戳）。 */
+  day: number;
+  /** 该桶内最早到期的时刻（毫秒时间戳）。 */
+  earliest_expire_at: number;
+  /** 该桶内临期资源包的剩余总量。 */
+  total: number;
+  packages: ExpiryPriorityPackage[];
+}
+
+/** 临期榜里的一行账号。 */
+export interface ExpiryPriorityAccountRank {
+  account_id: string;
+  account_name?: string;
+  buckets: ExpiryPriorityBucket[];
+  total_expiring: number;
+  earliest_expire_at: number | null;
+}
+
+/** 临期积分扫描结果（同时作为排行榜数据）。 */
+export interface ExpiryPriorityScanResult {
+  ok: boolean;
+  /** 扫描完成时刻（毫秒时间戳）。 */
+  scanned_at: number;
+  deadline: string;
+  /** 快照键：`版本:截止日`。快照还须匹配已保存的名单和阈值。 */
+  key: string;
+  selected_uids: string[];
+  low_credit_threshold: number;
+  accounts: ExpiryPriorityAccountRank[];
+}
+
+/** 正在使用中的「账号 × 模型」对（最近窗口内成功请求过）。 */
+export interface ExpiryPriorityActiveModel {
+  uid: string;
+  model: string;
+  /** 最近一次成功请求的时间戳（毫秒）。 */
+  ts: number;
+}
+
+/** 账号的模型冻结状态（内存态，重启清零）。 */
+export interface ExpiryPriorityFrozenModel {
+  model: string;
+  remainingMs: number;
+  /** 预计恢复时刻（毫秒时间戳）。 */
+  resumeAtMs: number;
+}
+
+/** 只读预览：反代页参与轮转账号池显示「账号 · 在用模型」「冻结 · 恢复时间」「下一个优选」。 */
+export interface ExpiryPriorityPreview {
+  ok: boolean;
+  edition: string;
+  enabled: boolean;
+  deadline: string;
+  selected_uids: string[];
+  low_credit_threshold: number;
+  /** 最近在用的账号 uid（= active[0].uid，兼容旧字段）。 */
+  current_uid: string | null;
+  /** 临期优先快照有效时，排除所有在用账号后的下一个优选 uid。 */
+  next_uid: string | null;
+  order: string[];
+  /** 「在用」判定窗口（毫秒）。 */
+  active_window_ms?: number;
+  /** 最近窗口内成功请求过的「账号 × 模型」，按最近时间倒序。 */
+  active?: ExpiryPriorityActiveModel[];
+  /** uid -> 被冻结的模型及恢复时间。 */
+  frozen?: Record<string, ExpiryPriorityFrozenModel[]>;
 }
 
 /** 反代配置：国内版与国际版各一个独立入口，互不影响。 */
@@ -294,11 +413,39 @@ export interface ProxyStatus {
 
 /** 「获取模型ID」的结果：客户端 model 字段该填什么。 */
 /** 一档（国内版 / 国际版）的模型列表。两版的模型不一样，所以分开看。 */
+export interface ProxyModelMeta {
+  local?: boolean;
+  virtual?: boolean;
+  id?: string;
+  name?: string;
+  alias_of?: string;
+  /** 上游 /v3/config 的权威计费字段，例如 "x0.00" / "x0.03"。 */
+  credits?: string;
+  /** 按官方折扣系数估算的展示倍率（如 "x0.40"），仅供展示、非实际扣费价；无数值折扣时与 credits 相同。 */
+  effective_credits?: string;
+  /** 存在官方数值折扣、可给出估算倍率时为 "official"；纯文案活动不设此值。 */
+  effective_source?: "official";
+  /** 当前生效促销的官方徽标与文案（仅供悬停说明，不参与折算）。 */
+  promotion_label?: string;
+  promotion_hint?: string;
+  /** 当前生效促销是否自带数值折扣；false 表示只有文案、无法估算，实际扣费以官方为准。 */
+  promotion_numeric?: boolean;
+  /** credits == "x0.00" 时为 true；仅作展示标记，不影响转发与计费。 */
+  free?: boolean;
+  context_length?: number;
+  max_output_tokens?: number;
+  supports_images?: boolean;
+  supports_tool_call?: boolean;
+  supports_reasoning?: boolean;
+}
+
 export interface ProxyModelsEdition {
   /** "domestic" | "international" */
   edition: string;
   label: string;
   models: string[];
+  /** 模型能力/计费元数据（可选，老后端不返回时按空处理）。 */
+  modelsMeta?: Record<string, ProxyModelMeta>;
   source: string;
   sourceUrl: string;
   /** 这一档没拉到时的原因；拉到则为 null。 */
@@ -552,8 +699,13 @@ export interface CreditOfficialUsage {
   errors: CreditOfficialUsageError[];
 }
 
-export interface CreditStatistics {
+interface StatisticsTime {
   generatedAt: number;
+  generatedDate?: string;
+  utcOffsetMinutes?: number;
+}
+
+export interface CreditStatistics extends StatisticsTime {
   retentionDays: number;
   coverageStartAt: number | null;
   summary: CreditStatsSummary;
@@ -567,7 +719,7 @@ export interface CreditStatistics {
 export interface TokenStatsTotals { total: number; input: number; output: number; cacheRead: number; cacheWrite: number; uncachedInput: number; records: number; cacheHitRate: number | null; }
 export interface TokenStatsGroup extends TokenStatsTotals { key: string; title?: string | null; project?: string; sessionId?: string; }
 export interface TokenStatsSource { source: "workbuddy" | "workbuddy-ai" | "codebuddy-cli" | "codebuddy-ide"; summary: TokenStatsTotals; models: TokenStatsGroup[]; projects: TokenStatsGroup[]; sessions: TokenStatsGroup[]; daily: TokenStatsGroup[]; /** Optional model-specific daily series for trend filtering. */ dailyByModel?: Record<string, TokenStatsGroup[]>; hours: TokenStatsGroup[]; filesScanned: number; parseErrors: number; coverageStartAt?: number | null; coverageEndAt?: number | null; }
-export interface TokenStatistics { generatedAt: number; rangeDays?: number | null; sources: TokenStatsSource[]; }
+export interface TokenStatistics extends StatisticsTime { rangeDays?: number | null; sources: TokenStatsSource[]; }
 
 export interface CodeBuddyCliStatus {
   configured: boolean;

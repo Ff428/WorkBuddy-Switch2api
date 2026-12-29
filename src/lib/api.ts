@@ -2,6 +2,7 @@ import { t } from "@/lib/i18n";
 import { invoke } from "@tauri-apps/api/core";
 import type {
   AccountMeta,
+  AccountRefreshResult,
   AccountRecord,
   AppStatus,
   AutoRotateConfig,
@@ -15,6 +16,8 @@ import type {
   CheckinResult,
   CreditExpiry,
   CreditStatistics,
+  ExpiryPriorityPreview,
+  ExpiryPriorityScanResult,
   TokenStatistics,
   CopyResult,
   GithubConfig,
@@ -135,6 +138,8 @@ const DEMO_READ_COMMANDS = new Set([
   "get_travel_status", "get_auto_travel_config",
   // 反代页：演示/Pages 里也要能渲染，否则整页只显示一条「演示模式下不可操作」
   "get_proxy_config", "get_proxy_status", "get_proxy_usage", "get_proxy_models",
+  // 临期积分扫描、只读快照与预览：演示/Pages 里也要能渲染，否则整页只显示一条「演示模式下不可操作」
+  "scan_proxy_expiry_priority", "get_proxy_expiry_priority_snapshot", "get_proxy_expiry_priority_preview",
   // 缓存迁移页：体检 / 验证 / 备份列表是只读的
   "cache_move_plan", "cache_move_verify", "cache_move_backups",
   // 更新防护页：状态是只读的（开关本身在演示模式下不可用）
@@ -177,6 +182,7 @@ const ROUTES: Record<string, Route> = {
   switch_codebuddy_cn_ide_account: { method: "POST", path: "/api/codebuddy-cn-ide/switch" },
   detect_codebuddy_cn_ide_account: { method: "POST", path: "/api/codebuddy-cn-ide/detect" },
   delete_account: { method: "POST", path: "/api/delete" },
+  set_account_group: { method: "POST", path: "/api/set-account-group" },
   update_account_display: { method: "POST", path: "/api/update-account-display" },
   oauth_start: { method: "POST", path: "/api/oauth/start" },
   oauth_status: { method: "POST", path: "/api/oauth/status" },
@@ -225,6 +231,9 @@ const ROUTES: Record<string, Route> = {
   get_proxy_usage: { method: "GET", path: "/api/proxy/usage" },
   reset_proxy_usage: { method: "POST", path: "/api/proxy/usage/reset" },
   get_proxy_models: { method: "GET", path: "/api/proxy/models" },
+  scan_proxy_expiry_priority: { method: "POST", path: "/api/proxy/expiry-priority/scan" },
+  get_proxy_expiry_priority_snapshot: { method: "GET", path: "/api/proxy/expiry-priority/snapshot" },
+  get_proxy_expiry_priority_preview: { method: "GET", path: "/api/proxy/expiry-priority/preview" },
   restart_proxy: { method: "POST", path: "/api/proxy/restart" },
 };
 
@@ -329,6 +338,8 @@ const LIVE_READS = new Set([
   "get_codebuddy_cn_ide_status",
   "detect_codebuddy_cn_ide_account",
   "get_proxy_models",
+  "get_proxy_expiry_priority_snapshot",
+  "get_proxy_expiry_priority_preview",
   // 🔴 反代用量**必须实时**：它每个请求都在变。放进可缓存名单会让「进页面看到的
   // 还是 60 秒前的旧值」，用户得手点刷新 —— 这正是要修的症状。
   // 放这里 = 既不缓存、也不清缓存（不会把同一次挂载里其它的缓存白刷掉）。
@@ -340,16 +351,20 @@ const LIVE_READS = new Set([
 
 type ReadCacheEntry = { at: number; value: unknown };
 const readCache = new Map<string, ReadCacheEntry>();
+// 刷新与旧请求可能乱序完成。只让最后发出的同键请求更新缓存。
+const latestRead = new Map<string, symbol>();
 // In-flight reads may outlive writes. Only the generation that started a read may publish it.
 let readGeneration = 0;
 
 function readCacheKey(cmd: string, args?: Record<string, unknown>): string {
+  if (cmd === "get_credit_statistics") return cmd;
   return args && Object.keys(args).length > 0 ? `${cmd}::${JSON.stringify(args)}` : cmd;
 }
 
 /** 手动让读缓存失效（一般不需要 —— 写命令会自动清）。 */
 export function invalidateApiCache(): void {
   readGeneration += 1;
+  latestRead.clear();
   readCache.clear();
 }
 
@@ -379,7 +394,6 @@ async function call<T>(cmd: string, args?: Record<string, unknown>, fresh = fals
     }
   }
 
-  const generation = readGeneration;
   const key = readCacheKey(cmd, args);
   const hit = readCache.get(key);
   const age = hit ? Date.now() - hit.at : Number.POSITIVE_INFINITY;
@@ -388,19 +402,20 @@ async function call<T>(cmd: string, args?: Record<string, unknown>, fresh = fals
 
   if (!forceFresh && hit && age <= FRESH_MS) return hit.value as T;
 
+  const request = Symbol();
+  latestRead.set(key, request);
+  const pending = dispatch<T>(cmd, args).then(value => {
+    if (latestRead.get(key) === request) readCache.set(key, { at: Date.now(), value });
+    return value;
+  }).finally(() => {
+    if (latestRead.get(key) === request) latestRead.delete(key);
+  });
   if (!forceFresh && hit && age <= STALE_MS) {
     // 先给页面旧数据（立刻渲染），后台刷新留给下一次。
-    void dispatch<T>(cmd, args)
-      .then((value) => {
-        if (generation === readGeneration) readCache.set(key, { at: Date.now(), value });
-      })
-      .catch(() => {});
+    void pending.catch(() => {});
     return hit.value as T;
   }
-
-  const value = await dispatch<T>(cmd, args);
-  if (generation === readGeneration) readCache.set(key, { at: Date.now(), value });
-  return value;
+  return pending;
 }
 
 // ---------------------------------------------------------------------------
@@ -423,8 +438,8 @@ export function getStatus(): Promise<AppStatus> {
   return call("get_status");
 }
 
-export function getAccounts(): Promise<{ accounts: AccountMeta[] }> {
-  return call("get_accounts");
+export function getAccounts(fresh = false): Promise<{ accounts: AccountMeta[] }> {
+  return call("get_accounts", undefined, fresh);
 }
 
 export function getCodebuddyCliStatus(): Promise<CodeBuddyCliStatus> {
@@ -620,6 +635,28 @@ export function revealAppInFinder(): Promise<void> {
 // 阶段 3：签到 + token 刷新
 // ---------------------------------------------------------------------------
 
+// WebUI 的两个状态接口每次都返回全量账号。同一轮并发读取只请求一次，
+// 不缓存结果；写入前后的读取也不能共用同一个在途请求。
+function webStatusReader<T extends { accountId: string }>(cmd: string) {
+  let pending: Promise<Map<string, T>> | undefined;
+  let generation = -1;
+  return async (id: string) => {
+    if (!pending || generation !== readGeneration) {
+      generation = readGeneration;
+      const request = httpCall<{ accounts: T[] }>(cmd)
+        .then(({ accounts }) => new Map(accounts.map((row) => [row.accountId, row])))
+        .finally(() => { if (pending === request) pending = undefined; });
+      pending = request;
+    }
+    return (await pending).get(id);
+  };
+}
+
+const webCheckinStatus = webStatusReader<{
+  accountId: string; ok: boolean; todayCheckedIn: boolean; active?: boolean; error?: string; raw?: unknown;
+}>("get_checkin_status");
+const webTravelStatus = webStatusReader<TravelStatus & { accountId: string }>("get_travel_status");
+
 export async function getCheckinStatus(accountId: string): Promise<{
   ok: boolean;
   todayCheckedIn: boolean;
@@ -638,19 +675,7 @@ export async function getCheckinStatus(accountId: string): Promise<{
     };
   }
   if (isWebui()) {
-    // webui 端为批量接口，按 accountId 过滤
-    const all = await httpCall<{
-      accounts: {
-        accountId: string;
-        email: string;
-        ok: boolean;
-        todayCheckedIn: boolean;
-        active?: boolean;
-        error?: string;
-        raw?: unknown;
-      }[];
-    }>("get_checkin_status");
-    const one = all.accounts.find((a) => a.accountId === accountId);
+    const one = await webCheckinStatus(accountId);
     return one
       ? { ok: one.ok, todayCheckedIn: one.todayCheckedIn, active: one.active, error: one.error, raw: one.raw }
       : { ok: false, todayCheckedIn: false, error: t("未找到账号") };
@@ -662,11 +687,13 @@ export function getCreditExpiry(accountId: string): Promise<CreditExpiry> {
   return call("get_credit_expiry", { accountId });
 }
 
-export function getCreditStatistics(refresh = false): Promise<CreditStatistics> {
-  return call("get_credit_statistics", refresh ? { refresh: true } : undefined);
+export function getCreditStatistics(refresh = false, fresh = false): Promise<CreditStatistics> {
+  return call("get_credit_statistics", refresh ? { refresh: true } : undefined, fresh);
 }
 
-export function getTokenStatistics(days?: number): Promise<TokenStatistics> { return call("get_token_statistics", days ? { days } : undefined); }
+export function getTokenStatistics(days?: number, fresh = false): Promise<TokenStatistics> {
+  return call("get_token_statistics", days ? { days } : undefined, fresh);
+}
 
 export function checkin(accountId: string): Promise<CheckinResult> {
   return call("checkin", { accountId });
@@ -715,6 +742,8 @@ export function saveProxyEditionConfig(
   endpoint: ProxyEndpoint,
   upstreamProxy?: string | null,
 ): Promise<{
+  importRevision?: string;
+  listen?: string;
   ok: boolean;
   running: boolean;
   endpoints: Array<{ edition: string; label: string; ok: boolean; error?: string | null }>;
@@ -756,6 +785,55 @@ export function getProxyModels(edition?: string): Promise<ProxyModels> {
   return call("get_proxy_models", { edition });
 }
 
+export interface AgentImportRequest {
+  revision: string;
+  agent: "opencode" | "claude";
+  edition: "domestic" | "international";
+  model: string;
+  listen: string;
+  keyIndex: number | null;
+}
+
+export interface AgentImportResult {
+  path: string;
+  backup: string | null;
+}
+
+export async function importAgentModel(request: AgentImportRequest): Promise<AgentImportResult> {
+  if (isDemoMode() || !isDesktop()) throw new Error("unavailable");
+  return invoke("import_agent_model", { request });
+}
+
+/**
+ * 临期积分扫描：对指定入口当前参与反代的账号跑一次「到期查询」，返回临期排行榜。
+ *
+ * 与「到期查询」走同一条 `get_credit_expiry` 链路（按其既有行为按需刷新 token），
+ * 不新增刷新/写入路径；结果同时落盘为快照供选号使用。
+ */
+export function scanProxyExpiryPriority(
+  edition: "domestic" | "international",
+  deadline: string,
+  accounts: string[],
+  lowCreditThreshold: number,
+): Promise<ExpiryPriorityScanResult> {
+  return call("scan_proxy_expiry_priority", { edition, deadline, accounts, lowCreditThreshold });
+}
+
+/** 只读读取已落盘的临期优先快照（弹窗打开时展示上次扫描结果），不触发扫描或刷新。 */
+export function getProxyExpiryPrioritySnapshot(
+  edition: "domestic" | "international",
+  deadline: string,
+): Promise<ExpiryPriorityScanResult | null> {
+  return call("get_proxy_expiry_priority_snapshot", { edition, deadline });
+}
+
+/** 只读预览：反代页参与轮转账号池显示「反代在用」与「下一个优选」两个标，不触发扫描或刷新。 */
+export function getProxyExpiryPriorityPreview(
+  edition: "domestic" | "international",
+): Promise<ExpiryPriorityPreview> {
+  return call("get_proxy_expiry_priority_preview", { edition });
+}
+
 /** 设置账号分组："desktop"=桌面端 / "proxy"=反代API / ""=未分组。 */
 export function setAccountGroup(
   accountId: string,
@@ -768,11 +846,18 @@ export function setAccountGroup(
  * 更新账号本地展示字段（备注 / 自填手机号 / 显示选择）。
  * patch 只传需要改的项：`note`（字符串或 null 清空）、`phoneNote`（字符串或 null 清空）、`displayField`。
  */
-export function updateAccountDisplay(
+export async function updateAccountDisplay(
   accountId: string,
   patch: { note?: string | null; phoneNote?: string | null; displayField?: "note" | "phone" | "nickname" },
 ): Promise<{ ok: boolean; account: AccountMeta }> {
-  return call("update_account_display", { accountId, patch });
+  // Tauri 直接返回元数据，HTTP 服务则带有 ok/account 外层。
+  const result = await call<AccountMeta | { ok: boolean; account?: AccountMeta; error?: string }>(
+    "update_account_display", { accountId, patch },
+  );
+  if ("ok" in result && !result.ok) throw new Error(result.error || t("保存失败"));
+  const account = "ok" in result ? result.account : result;
+  if (!account || account.id !== accountId) throw new Error(t("账号信息返回异常，请重新读取"));
+  return { ok: true, account };
 }
 
 export async function getTravelStatus(accountId: string): Promise<TravelStatus> {
@@ -780,11 +865,7 @@ export async function getTravelStatus(accountId: string): Promise<TravelStatus> 
     return screenshotDemoResponse("get_travel_status", { accountId }) as TravelStatus;
   }
   if (isWebui()) {
-    // webui 端为批量接口，按 accountId 过滤
-    const all = await httpCall<{
-      accounts: { accountId: string; email: string; label: TravelStatus["label"]; rewardCredit: number | null; locationName?: string | null; arriveAt?: number | null }[];
-    }>("get_travel_status");
-    const one = all.accounts.find((a) => a.accountId === accountId);
+    const one = await webTravelStatus(accountId);
     return one
       ? { label: one.label, rewardCredit: one.rewardCredit, locationName: one.locationName ?? null, arriveAt: one.arriveAt ?? null }
       : { label: "untraveled", rewardCredit: null, locationName: null, arriveAt: null };
@@ -835,7 +916,7 @@ export function getRotateLogs(): Promise<{ logs: RotateLog[] }> {
   return call("get_rotate_logs");
 }
 
-export function refreshAccountToken(accountId: string): Promise<AccountMeta> {
+export function refreshAccountToken(accountId: string): Promise<AccountRefreshResult> {
   return call("refresh_account_token", { accountId });
 }
 

@@ -28,9 +28,9 @@ use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use chrono::{FixedOffset, Local, NaiveDateTime, TimeZone};
+use chrono::{FixedOffset, Local, NaiveDateTime, TimeZone, Timelike};
 
-use super::account::{is_envelope, load_accounts, upsert_account};
+use super::account::{is_envelope, load_accounts};
 use super::config::{home_dir, now_ms};
 use super::edition::{desktop_user_agent, desktop_version, edition_of, Edition};
 use super::official;
@@ -39,6 +39,9 @@ use super::sse::SseDecoder;
 
 #[path = "proxy_config.rs"]
 mod proxy_config;
+
+mod local_inference;
+mod model_routing;
 
 const CONFIG_FILE: &str = "proxy.json";
 /// 国内版 **chat** 上游基址：官方桌面端 `product.json` 的 `endpoint` 与 5.8.3
@@ -964,6 +967,85 @@ pub struct Endpoint {
     /// 余额取「积分统计」的本地观察快照（`credit_usage_snapshots.json`），不实时查上游。
     #[serde(default)]
     pub min_credits: f64,
+    /// 临期积分优先：打开后，首次分配的轮转顺序改为「最先到期的桶 → 桶内临期总量降序」。
+    /// 默认关闭；关闭、快照过期、截止日非法时一律回退匀速轮转。
+    #[serde(default, skip_serializing_if = "ExpiryPriorityConfig::is_default")]
+    pub expiry_priority: ExpiryPriorityConfig,
+    #[serde(default, skip_serializing_if = "ModelRouting::is_default")]
+    pub model_routing: ModelRouting,
+}
+
+#[derive(Debug, Default, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum RoutingMode {
+    #[default]
+    Cloud,
+    Local,
+    Smart,
+}
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(default, deny_unknown_fields)]
+pub struct ModelRouting {
+    pub mode: RoutingMode,
+    pub free_only: bool,
+    pub ollama: bool,
+    pub lmstudio: bool,
+    pub local_model: String,
+    #[cfg(test)]
+    #[serde(skip)]
+    test_ollama_port: Option<u16>,
+}
+
+impl ModelRouting {
+    fn is_default(&self) -> bool {
+        self == &Self::default()
+    }
+
+    fn has_local(&self) -> bool {
+        self.mode != RoutingMode::Cloud && (self.ollama || self.lmstudio)
+    }
+}
+
+/// 临期积分优先的配置（入口级）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ExpiryPriorityConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    /// 截止日 `YYYY-MM-DD`（按 Asia/Shanghai 自然日）。空 = 未设置。
+    #[serde(default)]
+    pub deadline: String,
+    /// 当前反代在用账号的临期包剩余总量 ≤ 该值时，后台自动全量重扫临期榜；
+    /// 同时作为扫描时剔除低余量临期包的阈值（≤ 0 表示不启用）。
+    #[serde(
+        default = "default_low_credit_threshold",
+        skip_serializing_if = "is_default_low_credit_threshold"
+    )]
+    pub low_credit_threshold: f64,
+}
+
+fn default_low_credit_threshold() -> f64 {
+    crate::modules::expiry_priority::DEFAULT_LOW_CREDIT_THRESHOLD
+}
+
+fn is_default_low_credit_threshold(value: &f64) -> bool {
+    (*value - default_low_credit_threshold()).abs() < f64::EPSILON
+}
+
+impl ExpiryPriorityConfig {
+    fn is_default(&self) -> bool {
+        self == &Self::default()
+    }
+}
+
+impl Default for ExpiryPriorityConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            deadline: String::new(),
+            low_credit_threshold: default_low_credit_threshold(),
+        }
+    }
 }
 
 impl Default for Endpoint {
@@ -977,6 +1059,8 @@ impl Default for Endpoint {
             extra_models: Vec::new(),
             aliases: HashMap::new(),
             min_credits: 0.0,
+            expiry_priority: ExpiryPriorityConfig::default(),
+            model_routing: ModelRouting::default(),
         }
     }
 }
@@ -1200,6 +1284,16 @@ pub fn load_proxy_config() -> ProxyConfig {
     })
 }
 
+/// Hold the configuration lock only for local reads and snapshot commits.
+pub(crate) fn with_proxy_config<R>(
+    f: impl FnOnce(&ProxyConfig) -> Result<R, String>,
+) -> Result<R, String> {
+    proxy_config::locked(|| {
+        let cfg = load_proxy_config_unlocked(&config_path(), false, |path| std::fs::read_to_string(path))?;
+        f(&cfg)
+    })
+}
+
 /// Call under the shared configuration lock. Only a missing file is a first-run default.
 fn load_proxy_config_unlocked(
     path: &std::path::Path,
@@ -1253,6 +1347,7 @@ fn validated_config(cfg: &ProxyConfig) -> Result<ProxyConfig, String> {
         let ep = cfg.endpoint_mut(edition);
         ep.listen = proxy_config::normalize_listen(&ep.listen, default_listen_of(edition))?;
     }
+    local_inference::validate(&cfg)?;
     Ok(cfg)
 }
 
@@ -1300,13 +1395,13 @@ fn save_proxy_edition_config_at<R>(
     apply: impl FnOnce(&ProxyConfig) -> R,
 ) -> Result<R, String> {
     // Validate before even reading/migrating configuration: invalid input has no disk/runtime effects.
-    endpoint.listen = proxy_config::normalize_listen(&endpoint.listen, default_listen_of(edition))?;
+    endpoint.normalize_listen(edition)?;
     proxy_config::update(
         || load_proxy_config_unlocked(path, false, read),
         |cfg| {
             *cfg.endpoint_mut(edition) = endpoint;
             if let Some(upstream) = upstream_proxy { cfg.upstream_proxy = upstream; }
-            Ok(())
+            local_inference::validate(cfg)
         },
         |cfg| write_proxy_config_at(path, cfg),
         apply,
@@ -1437,6 +1532,211 @@ impl Drop for LeaseGuard {
     }
 }
 
+/// 「反代在用」的判定窗口：最近 90 秒内有成功请求的「账号 × 模型」对视为在用。
+/// 并发时同一入口可能有多个账号、多个模型同时服务，所以返回的是列表而非单个 uid。
+const ACTIVE_WINDOW_MS: i64 = 90_000;
+
+/// 内存态的「账号 × 模型最近成功时间」表。
+///
+/// 为什么不只看 `proxy-usage.json` 的 `recent`：那份列表只保留最近 100 条
+/// （`USAGE_RECENT_MAX`），高并发时 90 秒内的记录可能被挤出去，导致在用账号漏标
+/// 甚至被误当成空闲账号当成「下一个优选」。这里每次成功请求顺手记一笔，
+/// key = (存储目录, 版本, uid, 模型)，只在进程内有效（重启后的 90 秒窗口由 `recent` 兜底）。
+fn recent_success_table() -> &'static Mutex<HashMap<(String, String, String, String), i64>> {
+    static T: OnceLock<Mutex<HashMap<(String, String, String, String), i64>>> = OnceLock::new();
+    T.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn note_recent_success(edition: Edition, uid: &str, model: &str, ts: i64) {
+    let home = home_dir().to_string_lossy().to_string();
+    let key = (
+        home.clone(),
+        edition.key().to_string(),
+        uid.to_string(),
+        model.to_string(),
+    );
+    if let Ok(mut table) = recent_success_table().lock() {
+        // 顺手清理该存储目录下已经过窗的旧条目，避免表无限增长。
+        table.retain(|k, v| k.0 != home || ts.saturating_sub(*v) <= ACTIVE_WINDOW_MS);
+        table.insert(key, ts);
+    }
+}
+
+/// 账号列表的「在用模型 / 冻结恢复 / 下一个优选」只读预览。
+///
+/// 只读配置、用量记录和临期榜快照，**不触发扫描、不刷新 token**。
+/// - `active`：最近 90 秒内成功请求过的「账号 × 模型」（按最近时间倒序、去重）；
+/// - `current_uid`：`active` 里最近使用的 uid（兼容旧字段）；
+/// - `next_uid`：临期优先生效且快照有效时，按快照顺序排除所有在用账号后的第一个账号；
+/// - `frozen`：内存态模型冻结（uid -> 模型 + 剩余时间 + 预计恢复时刻），重启即清空。
+pub fn selection_preview(edition: Edition) -> Value {
+    let cfg = load_proxy_config();
+    let ep = cfg.endpoint(edition);
+    let accounts = proxy_accounts_for_config(edition, &cfg);
+    let pool_uids: Vec<String> = accounts
+        .iter()
+        .filter_map(|a| a.get("uid").and_then(Value::as_str).map(str::to_string))
+        .collect();
+    let now = now_ms();
+    let usage = load_usage_for(edition);
+    let recent = usage["recent"].as_array();
+    let mut active_items: Vec<(i64, String, String)> = recent
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|r| {
+                    if r.get("ok").and_then(Value::as_bool) != Some(true) {
+                        return None;
+                    }
+                    let ts = r.get("ts").and_then(Value::as_i64)?;
+                    if ts > now + 5_000 || now - ts > ACTIVE_WINDOW_MS {
+                        return None;
+                    }
+                    let uid = r.get("uid").and_then(Value::as_str)?.to_string();
+                    if !pool_uids.iter().any(|u| u == &uid) {
+                        return None;
+                    }
+                    let model = r
+                        .get("model")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string();
+                    Some((ts, uid, model))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    // 合并内存表中的成功记录：即使高并发把该条挤出了 recent 的 100 条上限，也不会漏标。
+    let home = home_dir().to_string_lossy().to_string();
+    let ed_key = edition.key().to_string();
+    if let Ok(table) = recent_success_table().lock() {
+        for ((h, e, uid, model), ts) in table.iter() {
+            if *h != home || *e != ed_key {
+                continue;
+            }
+            if *ts > now + 5_000 || now - *ts > ACTIVE_WINDOW_MS {
+                continue;
+            }
+            if !pool_uids.iter().any(|u| u == uid) {
+                continue;
+            }
+            active_items.push((*ts, uid.clone(), model.clone()));
+        }
+    }
+    active_items.sort_by(|a, b| b.0.cmp(&a.0));
+    // 同一「账号 × 模型」只保留最近一条；同一模型被不同账号并发使用时各自保留。
+    let mut seen: Vec<(String, String)> = Vec::new();
+    active_items.retain(|(_, uid, model)| {
+        let key = (uid.clone(), model.clone());
+        if seen.contains(&key) {
+            false
+        } else {
+            seen.push(key);
+            true
+        }
+    });
+    let active: Vec<Value> = active_items
+        .iter()
+        .map(|(ts, uid, model)| json!({ "uid": uid, "model": model, "ts": ts }))
+        .collect();
+    let active_uids: Vec<&str> = active
+        .iter()
+        .filter_map(|a| a.get("uid").and_then(Value::as_str))
+        .collect();
+    let last_ok = recent.and_then(|arr| {
+        arr.iter().find(|r| r.get("ok").and_then(Value::as_bool) == Some(true))
+    });
+    let current_uid = active_uids
+        .first()
+        .map(|s| s.to_string())
+        .or_else(|| {
+            last_ok
+                .or_else(|| recent.and_then(|arr| arr.first()))
+                .and_then(|r| r.get("uid").and_then(Value::as_str))
+                .map(str::to_string)
+        })
+        .filter(|uid| pool_uids.contains(uid));
+    let priority = crate::modules::expiry_priority::priority_order_for_config(edition, &cfg);
+    let slots: Vec<(String, Edition)> = pool_uids
+        .iter()
+        .map(|uid| (uid.clone(), edition))
+        .collect();
+    let order: Vec<String> = attempt_order(&slots, priority.as_deref(), 0)
+        .into_iter()
+        .map(|i| pool_uids[i].clone())
+        .collect();
+    let next_uid = priority.and_then(|ranked| {
+        ranked
+            .iter()
+            .find(|uid| !active_uids.contains(&uid.as_str()))
+            .cloned()
+    });
+    let mut frozen = serde_json::Map::new();
+    let pool = active_pool_for(edition);
+    for uid in &pool_uids {
+        let Some(pool) = &pool else { break };
+        let list: Vec<Value> = pool.model_cooldowns_for(uid, edition)
+            .into_iter()
+            .map(|(model, ms)| {
+                json!({
+                    "model": model,
+                    "remainingMs": ms,
+                    "resumeAtMs": now + ms,
+                })
+            })
+            .collect();
+        if !list.is_empty() {
+            frozen.insert(uid.clone(), Value::Array(list));
+        }
+    }
+    json!({
+        "ok": true,
+        "edition": edition.key(),
+        "enabled": ep.expiry_priority.enabled,
+        "deadline": ep.expiry_priority.deadline,
+        "selected_uids": ep.accounts,
+        "low_credit_threshold": ep.expiry_priority.low_credit_threshold,
+        "current_uid": current_uid,
+        "next_uid": next_uid,
+        "order": order,
+        "active_window_ms": ACTIVE_WINDOW_MS,
+        "active": active,
+        "frozen": frozen,
+    })
+}
+
+/// 根据临期优先顺序排出本轮尝试槽位的顺序（纯函数，便于单测）。
+///
+/// - `priority` 为 `None`：按 `cursor` 做原来的匀速轮转；
+/// - `priority` 为 `Some(order)`：先按 `order` 里出现的账号（uid 精确匹配，
+///   `slots` 按下标对应的池内槽位），再把没出现在 `order` 里的槽位按原轮转顺序
+///   补在后面兜底（扫描后新加的账号、该版本无临期包的账号）。
+fn attempt_order(
+    slots: &[(String, Edition)],
+    priority: Option<&[String]>,
+    cursor: usize,
+) -> Vec<usize> {
+    let count = slots.len();
+    let mut order: Vec<usize> = Vec::with_capacity(count);
+    if let Some(priority) = priority {
+        for uid in priority {
+            for (index, (slot_uid, _)) in slots.iter().enumerate() {
+                if slot_uid == uid && !order.contains(&index) {
+                    order.push(index);
+                }
+            }
+        }
+        for step in 0..count {
+            let index = (cursor + step) % count;
+            if !order.contains(&index) {
+                order.push(index);
+            }
+        }
+        return order;
+    }
+    order.extend((0..count).map(|step| (cursor + step) % count));
+    order
+}
+
 struct Pool {
     leases: Vec<std::sync::Mutex<AccountLease>>,
     cursor: AtomicUsize,
@@ -1515,7 +1815,7 @@ impl Pool {
         session: Option<&str>,
         floor: f64,
     ) -> Option<LeaseGuard> {
-        self.pick_excluding(want, model, session, floor, None)
+        self.pick_excluding(want, model, session, floor, None, None)
     }
 
     /// 同 [`Pool::pick`]，但可排除一个 uid。
@@ -1530,6 +1830,7 @@ impl Pool {
         session: Option<&str>,
         floor: f64,
         exclude_uid: Option<&str>,
+        priority: Option<&[String]>,
     ) -> Option<LeaseGuard> {
         // 积分保护：只有开了阈值才去读余额表（按文件 mtime 缓存，读一次很快）。
         let balances = if floor > 0.0 {
@@ -1603,8 +1904,18 @@ impl Pool {
 
         // ② 健康过滤 + 轮转
         let start = self.cursor.fetch_add(1, Ordering::Relaxed);
+        let order = priority.map(|uids| {
+            let slots: Vec<_> = self.leases.iter().map(|slot| {
+                let lease = slot.lock().unwrap_or_else(|err| err.into_inner());
+                (lease.uid.clone(), lease.edition)
+            }).collect();
+            attempt_order(&slots, Some(uids), start)
+        });
         for i in 0..self.leases.len() {
-            let idx = (start + i) % self.leases.len();
+            let idx = match &order {
+                Some(indices) => indices[i],
+                None => start.wrapping_add(i) % self.leases.len(),
+            };
             let (uid, edition) = {
                 let Ok(lease) = self.leases[idx].lock() else {
                     continue;
@@ -1814,6 +2125,28 @@ impl Pool {
         }
     }
 
+    /// 该账号被冻结的模型及剩余冷却毫秒数（仅未过期项，供界面展示）。
+    fn model_cooldowns_for(&self, uid: &str, edition: Edition) -> Vec<(String, i64)> {
+        let now = Instant::now();
+        for slot in &self.leases {
+            let Ok(lease) = slot.lock() else { continue };
+            if lease.uid != uid || lease.edition != edition {
+                continue;
+            }
+            let mut out: Vec<(String, i64)> = lease
+                .model_cooldowns
+                .iter()
+                .map(|(model, until)| {
+                    (model.clone(), until.saturating_duration_since(now).as_millis() as i64)
+                })
+                .filter(|(_, ms)| *ms > 0)
+                .collect();
+            out.sort_by(|a, b| a.0.cmp(&b.0));
+            return out;
+        }
+        Vec::new()
+    }
+
     /// 该账号剩余冷却毫秒数：短冷却与**所有模型**长冷却里最晚的那个。
     /// 不在冷却中返回 None。
     fn cooling_for(&self, uid: &str, edition: Edition) -> Option<i64> {
@@ -1896,7 +2229,12 @@ async fn take_account(
     // 任何一边刷新都会让另一边变成「旧 refresh token」，上游按重用检测吊销后
     // 客户端直接掉登录。有别的号就绝不用它；只剩它时才降级使用并明确告警。
     let active_uid = want.and_then(crate::modules::auth_file::active_client_uid_for);
-    let mut guard = pool.pick_excluding(want, model, session, floor, active_uid.as_deref());
+    let priority = want.and_then(|edition| {
+        crate::modules::expiry_priority::priority_order_for_config(edition, cfg)
+    });
+    let mut guard = pool.pick_excluding(
+        want, model, session, floor, active_uid.as_deref(), priority.as_deref(),
+    );
     if guard.is_none() {
         if let Some(active) = active_uid.as_deref() {
             // 默认降级使用：没有备用号时，完全停掉反代对用户来说更糟。真正
@@ -1913,7 +2251,7 @@ async fn take_account(
                     "[反代] 没有备用号，降级使用 WorkBuddy 当前账号 {active}（只共用 access token，\
                      不会主动刷新它的 refresh token）"
                 );
-                guard = pool.pick_excluding(want, model, session, floor, None);
+                guard = pool.pick_excluding(want, model, session, floor, None, priority.as_deref());
             }
         }
     }
@@ -1948,7 +2286,7 @@ async fn take_account(
             }
         }
     }
-    let _ = upsert_account(&acc);
+    // 刷新已在账号事务中落盘。取号结束时再写入整个副本会回滚并发扫码授权。
     Some((acc, guard))
 }
 
@@ -2475,127 +2813,158 @@ fn strip_env_injection(text: &str) -> Option<String> {
     Some(cleaned.to_string())
 }
 
-/// Convert provider-shaped error bodies into the OpenAI `error` envelope.
-/// WorkBuddy uses `code` + `msg` / `displayMsg`; compatible gateways may use
-/// `error.message` or `message`. Provider-only details are retained verbatim.
-fn normalize_upstream_error(text: &str) -> Value {
-    let parsed = serde_json::from_str::<Value>(text).ok();
-    let message = parsed
-        .as_ref()
-        .and_then(|value| {
-            [
-                "/error/message",
-                "/error/msg",
-                "/message",
-                "/msg",
-                "/displayMsg/en",
-                "/displayMsg/zh",
-                "/displayTips/en",
-                "/displayTips/zh",
+// 部分网关在 JSON 前加 HTTP 状态，或把原始错误再序列化进 message。
+fn error_object(text: &str) -> Option<Value> {
+    let text = text.trim();
+    let text = match text.split_once(':') {
+        Some((prefix, rest)) if prefix.len() == 3 && prefix.bytes().all(|b| b.is_ascii_digit()) => rest.trim_start(),
+        _ => text,
+    };
+    if !text.starts_with('{') {
+        return None;
+    }
+    serde_json::from_str(text).ok()
+}
+
+fn numeric_code(code: &Value) -> Option<u64> {
+    code.as_u64().or_else(|| {
+        let text = code.as_str()?.trim();
+        if text.starts_with('+') || (text.len() > 1 && text.starts_with('0')) {
+            return None;
+        }
+        text.parse().ok()
+    })
+}
+
+// 拒绝优先于包装层 HTTP 状态或瞬时错误。保留原来的数字/字符串，供调用方读取。
+#[derive(Default)]
+struct UpstreamError {
+    code: Option<Value>,
+    message: Option<String>,
+    request_id: Option<String>,
+    channel_message: bool,
+    retry_disabled: bool,
+}
+
+impl UpstreamError {
+    fn parse(text: &str) -> Self {
+        let mut result = Self::default();
+        if let Some(body) = error_object(text) {
+            result.inspect(&body, 0);
+            result.message = [
+                "/error/message", "/error/msg", "/message", "/msg", "/displayMsg/en", "/displayMsg/zh",
+                "/displayTips/en", "/displayTips/zh", "/error",
             ]
             .into_iter()
-            .find_map(|path| value.pointer(path).and_then(Value::as_str))
-            .or_else(|| value.get("error").and_then(Value::as_str))
-        })
-        .map(str::trim)
-        .filter(|message| !message.is_empty())
-        .unwrap_or_else(|| {
-            let fallback = text.trim();
-            if fallback.is_empty() {
-                "Upstream returned an error without a message."
-            } else {
-                fallback
-            }
-        });
-    const MAX_ERROR_MESSAGE_BYTES: usize = 4 * 1024;
-    let message = if message.len() > MAX_ERROR_MESSAGE_BYTES {
-        format!("{}…", &message[..cut_at(message, MAX_ERROR_MESSAGE_BYTES)])
-    } else {
-        message.to_string()
-    };
-
-    let mut error = json!({
-        "message": message,
-        "type": "upstream_error",
-        "provider_error": text,
-    });
-    let code = parsed.as_ref().and_then(|value| {
-        value
-            .pointer("/error/code")
-            .or_else(|| value.get("code"))
-            .or_else(|| value.pointer("/error/errorCode"))
-    });
-    if let Some(code) = code.filter(|code| code.is_string() || code.is_number()) {
-        error["code"] = code.clone();
+            .find_map(|path| body.pointer(path).and_then(Value::as_str))
+            .map(str::trim)
+            .filter(|msg| !msg.is_empty())
+            .map(str::to_owned);
+        } else {
+            result.channel_message = channel_message(text);
+        }
+        result
     }
-    json!({ "error": error })
+
+    fn inspect(&mut self, body: &Value, depth: usize) {
+        fn priority(code: &Value) -> u8 {
+            match numeric_code(code) {
+                Some(11140) => 3,
+                Some(11128) => 2,
+                Some(10085) => 1,
+                _ => 0,
+            }
+        }
+        self.retry_disabled |= [body, &body["error"], &body["data"]]
+            .into_iter().any(upstream_retry_disabled);
+        // 只从额外的包装层提取拒绝，禁止根据嵌套的瞬时码新增重试。
+        if depth == 0 {
+            self.code = ["/error/code", "/code", "/error/errorCode"]
+                .into_iter()
+                .filter_map(|path| body.pointer(path))
+                .find(|code| code.is_number() || code.is_string())
+                .cloned();
+        }
+        for path in [
+            "/error/code", "/code", "/error/errorCode", "/errorCode", "/data/code",
+            "/data/error/code", "/extError/code", "/error/provider_error/code",
+        ] {
+            let Some(code) = body.pointer(path) else { continue };
+            if priority(code) > self.code.as_ref().map(priority).unwrap_or(0) {
+                self.code = Some(code.clone());
+            }
+        }
+        if self.request_id.is_none() {
+            self.request_id = ["/requestId", "/error/requestId"]
+                .into_iter()
+                .find_map(|path| body.pointer(path).and_then(Value::as_str))
+                .filter(|id| !id.is_empty() && id.len() <= 64 && !id.contains(char::is_control))
+                .map(str::to_owned);
+        }
+        for path in [
+            "/message", "/msg", "/error", "/error/message", "/error/msg", "/error/provider_error",
+            "/data/message", "/data/msg", "/displayMsg/en", "/displayTips/en",
+        ] {
+            let Some(message) = body.pointer(path).and_then(Value::as_str) else { continue };
+            if depth < 2 {
+                if let Some(inner) = error_object(message) {
+                    self.inspect(&inner, depth + 1);
+                    continue;
+                }
+            }
+            self.channel_message |= channel_message(message);
+        }
+    }
+
+    /// 保留原始响应和业务码，显示文案与重试决策使用同一份分类结果。
+    fn normalized(&self, text: &str) -> Value {
+        let message = self.message.as_deref().unwrap_or_else(|| {
+            if text.trim().is_empty() { "Upstream returned an error without a message." } else { text.trim() }
+        });
+        const LIMIT: usize = 4 * 1024;
+        let message = if message.len() > LIMIT {
+            format!("{}…", &message[..cut_at(message, LIMIT)])
+        } else {
+            message.to_string()
+        };
+        let mut error = json!({"message": message, "type": "upstream_error", "provider_error": text});
+        if let Some(code) = &self.code {
+            error["code"] = code.clone();
+        }
+        json!({"error": error})
+    }
+
+    fn response(&self, status: StatusCode, text: &str) -> Response {
+        (status, Json(self.normalized(text))).into_response()
+    }
+
+    fn number(&self) -> Option<u64> {
+        self.code.as_ref().and_then(numeric_code)
+    }
+
+    fn is_channel_block(&self) -> bool {
+        self.number() == Some(11128) || (self.number() != Some(11140) && self.channel_message)
+    }
+
+    fn policy_denied(&self) -> bool {
+        self.channel_message || matches!(self.number(), Some(10085 | 11128 | 11140))
+    }
+
+    fn transient_code(&self) -> Option<u64> {
+        self.number().filter(|code| matches!(code, 11133 | 11134 | 14003) && !self.policy_denied())
+    }
 }
 
-fn normalized_upstream_error_response(status: StatusCode, text: &str) -> Response {
-    (status, Json(normalize_upstream_error(text))).into_response()
+fn channel_message(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("unapproved channel") || lower.contains("request illegal")
 }
 
-/// 上游失败体里是否带某个业务码（形如 `"code":11133` 或 `"code": 11133`）。
-///
-/// 🔴 不要直接 `text.contains("11128")`：`requestId` 是 32 位十六进制，
-/// 天然可能撞出 `11128` / `11133` 这样的子串 —— 那样会把正常失败误判成特定错误码。
-/// 锚在 `"code":` 上才可靠。
-fn has_upstream_code(text: &str, code: &str) -> bool {
-    text.contains(&format!("\"code\":{code}")) || text.contains(&format!("\"code\": {code}"))
-}
-
-/// 上游「模型侧瞬时故障」——官方文档把 `11133` / `11134` / `14003` 都归为
-/// 「多与模型侧状态有关」，处理建议是「新开会话或切换模型重试」。
-///
-/// 🔴 这一类**不是**参数错误：2026-10-26 用 `glm-5.3-flash` 逐个试过
-/// `stop` / `response_format` / `logprobs` / `seed` / `reasoning_effort` /
-/// `stream_options` / `parallel_tool_calls` / 图片输入 / 80 个 tools /
-/// 7.5 万字 system / `tool_call` 配对断裂，**全部 200**，单参数复现不出来。
-/// 对照开源实现 `opencode-codebuddy-oauth`：它把 11133 当「服务端侧故障窗口」，
-/// 按 1s→4s→10s→25s 退避幂等重发，同构请求稍后即成功。
-///
-/// ⇒ 正确处置是**重试**，而不是冷却账号 —— 账号和请求都没问题。
-fn is_transient_model_error(text: &str) -> bool {
-    transient_code(text).is_some()
-}
-
-/// 命中时返回具体是哪个业务码（用于给用户看「是哪个码」）。
-fn transient_code(text: &str) -> Option<&'static str> {
-    ["11133", "11134", "14003"]
-        .into_iter()
-        .find(|code| has_upstream_code(text, code))
-}
-
-/// 从上游失败体里抠出 `requestId`（官方叫 **Trace ID**，申诉时必填）。
-///
-/// 形如 `"requestId":"9d5bc5fd-3e04-4752-8e13-a8d4cf28767e"`。
-/// 官方渠道明确要求把它写进工单/邮件标题，否则客服定位不到具体请求。
-fn upstream_request_id(text: &str) -> Option<String> {
-    let key = "\"requestId\":\"";
-    let start = text.find(key)? + key.len();
-    let rest = &text[start..];
-    let end = rest.find('"')?;
-    let id = &rest[..end];
-    (!id.is_empty() && id.len() <= 64).then(|| id.to_string())
-}
-
-/// 上游是否把该账号判成**风控限制**（`11140`）。
-///
-/// 判据来自 2026-10-29 实测（国际版 5/5 可用号）：
-///
-/// ```text
-/// 403 {"code":11140,"msg":"request illegal",
-///      "displayMsg":{"en":"Your account has been restricted due to unusual activity"}}
-/// ```
-///
-/// 关键鉴别：**同一个 token 读 `/v2/enterprises/personal/models` 仍 200**。
-/// 所以它不是 token 失效（那会 401）、不是渠道校验（11128）、也不是 IP 风控
-/// （国内版在同一条网络下 200 正常）——是**这个账号的对话能力被限制**。
-///
-/// 🔴 与 `11128 request illegal` 的区别：两者 `msg` 相同，**只能靠 `code` 分辨**。
-/// 11128 改负载还有救；11140 改什么都没用，只能等或申诉。
-fn is_account_restricted(text: &str) -> bool {
-    has_upstream_code(text, "11140")
+/// 积分查询使用相同的拒绝判定。明确拒绝时同时禁止刷新和旧接口回退。
+pub(super) fn upstream_stops_retry(response: &Value) -> bool {
+    let mut error = UpstreamError::default();
+    error.inspect(response, 0);
+    error.retry_disabled || error.policy_denied()
 }
 
 /// 模型侧瞬时故障的重试次数（退避见 [`MODEL_RETRY_BACKOFF_MS`]）。
@@ -2607,25 +2976,6 @@ const MAX_MODEL_RETRY: usize = 3;
 /// 而实测这类故障窗口通常几秒内就恢复。
 const MODEL_RETRY_BACKOFF_MS: [u64; MAX_MODEL_RETRY] = [1_000, 3_000, 8_000];
 
-/// 上游的失败响应体是不是「渠道校验」拦截（`11128`）。
-///
-/// 只看响应体里有没有这个码 / 这句 msg —— 上游把它包在 `message` 字符串里再套一层
-/// JSON，所以不能按结构化字段取，直接做子串匹配最稳。
-///
-/// 判定成它之后**绝不能冷却账号** —— 号是好的（读接口照样 200），
-/// 冻它只会把整个账号池拖空。理由见 4xx 分支里的实测记录。
-fn is_channel_block(text: &str) -> bool {
-    // 🔴 必须先排除 11140：它的 msg 也是 `request illegal`（与 11128 一字不差），
-    // 只按 msg 判会把「账号被风控限制」误当成「渠道校验」。
-    if is_account_restricted(text) {
-        return false;
-    }
-    // 锚 `"code":` 而不是裸子串 —— `requestId` 是十六进制，可能撞出 11128。
-    has_upstream_code(text, "11128")
-        || text.contains("unapproved channel")
-        || text.contains("request illegal")
-}
-
 fn upstream_retry_disabled(incoming: &Value) -> bool {
     incoming.pointer("/retry_policy/retry").and_then(Value::as_bool) == Some(false)
 }
@@ -2633,18 +2983,18 @@ fn upstream_retry_disabled(incoming: &Value) -> bool {
 fn should_retry_account_error(
     status: StatusCode,
     retries_disabled: bool,
-    channel_block: bool,
+    policy_denied: bool,
     retry_count: usize,
 ) -> bool {
     !retries_disabled
-        && !channel_block
+        && !policy_denied
         && retry_count < MAX_ACCOUNT_RETRY
         && (status.as_u16() == 429 || status.is_server_error())
 }
 
 fn channel_block_error_message(edition_label: &str, status: u16, retries_disabled: bool) -> String {
     let retry_note = if retries_disabled {
-        "请求中的 retry_policy.retry=false，未执行代理自动重发。"
+        "retry_policy.retry=false，未执行代理自动重发。"
     } else {
         "对这类策略拒绝不会自动重发。"
     };
@@ -2657,9 +3007,7 @@ fn channel_block_error_message(edition_label: &str, status: u16, retries_disable
 
 /// 上游 APISIX / openresty 边缘网关返回的 **HTML 401**。
 ///
-/// 与业务 JSON 401 不同：这是网关在会话被风控吊销后直接吐的
-/// `401 Authorization Required` 页面（`Server: APISIX` / `Powered by openresty`），
-/// 常常同时带 `WWW-Authenticate: ... Session has been revoked`。
+/// 网关 HTML 页面没有业务码，不能单凭它判断是否吊销。
 ///
 /// 处置原则（issue #11）：
 /// - **不把它当「token 过期」立刻判死** —— 页面里没有业务码，可能只是边缘节点抖动；
@@ -3269,6 +3617,35 @@ fn check_auth(headers: &HeaderMap, ep: &Endpoint) -> bool {
     auth_key(headers, ep).is_some()
 }
 
+impl Endpoint {
+    pub fn normalize_listen(&mut self, edition: Edition) -> Result<(), String> {
+        self.listen = proxy_config::normalize_listen(&self.listen, default_listen_of(edition))?;
+        Ok(())
+    }
+
+    /// Process-local change detector for the desktop model picker. Keep key order,
+    /// but sort the alias map so re-reading the same JSON gives the same revision.
+    pub fn import_revision(&self, edition: Edition) -> String {
+        use std::hash::{BuildHasher, RandomState};
+        static STATE: OnceLock<RandomState> = OnceLock::new();
+        let mut aliases: Vec<_> = self.aliases.iter().collect();
+        aliases.sort_unstable();
+        let keys: Vec<_> = self.api_keys.iter()
+            .map(|entry| (&entry.key, &entry.note, &entry.models))
+            .collect();
+        let revision = STATE.get_or_init(RandomState::new).hash_one((
+            edition.key(), self.enabled, &self.listen, &self.api_key,
+            keys, aliases, &self.extra_models, &self.model_routing, &self.accounts,
+        ));
+        format!("{revision:016x}")
+    }
+
+    /// Agent 导入与请求鉴权使用同一套别名解析和通配规则。
+    pub fn extra_key_allows(&self, entry: &ApiKeyEntry, model: &str) -> bool {
+        model_allowed(Some(entry), &resolve_model_alias(&self.aliases, model))
+    }
+}
+
 /// 模型是否在这把 key 的允许范围内。`entry` 为 None 表示主 key / 匿名 → 不限。
 /// 通配符只支持 `*` 前缀 / 后缀 / 全匹配（够用且不会写出性能陷阱）。
 fn model_allowed(entry: Option<&ApiKeyEntry>, model: &str) -> bool {
@@ -3329,8 +3706,173 @@ struct ModelMeta {
     supports_images: Option<bool>,
     supports_tool_call: Option<bool>,
     supports_reasoning: Option<bool>,
+    /// 上游模型目录给出的计费标签，如 `"x0.00"` / `"x0.03"`；仅用于展示，不参与扣费。
+    credits: Option<String>,
+    /// 当前模型命中的促销折扣（来自 `/v3/config` 的 `modelPromotions`，按时段动态生效）。
+    promotions: Vec<ModelPromotion>,
     /// 上游条目自己声明「这不是对话模型」（补全 / 生图 / 短输出）。
     non_chat: bool,
+}
+
+/// 一条促销规则：数值折扣可选；没有数值时只透出官方徽标/文案，绝不自行折算。
+#[derive(Clone, Debug, Default)]
+struct ModelPromotion {
+    /// 仅当官方下发 `discount.factor` 时为 Some；纯文案活动为 None。
+    factor: Option<f64>,
+    priority: i64,
+    label: Option<String>,
+    hint: Option<String>,
+    /// RFC3339 起止时间（如 `2026-12-01T00:00:00+08:00`）。
+    valid_from: Option<String>,
+    valid_until: Option<String>,
+    /// 每日生效时段（分钟数，支持跨午夜，如 23:00→7:50）。
+    daily: Vec<(u32, u32)>,
+}
+
+/// 从 `/v3/config` 顶层的 `modelPromotions` 解析出每个模型的促销。
+/// 只有带 `discount.factor` 的条目参与估算倍率计算；纯文案活动仅透出官方说明，不猜折扣。
+fn parse_model_promotions(v: &Value) -> HashMap<String, Vec<ModelPromotion>> {
+    let mut out: HashMap<String, Vec<ModelPromotion>> = HashMap::new();
+    let Some(promos) = v.pointer("/data/modelPromotions").and_then(Value::as_array) else {
+        return out;
+    };
+    for p in promos {
+        if p.get("enabled").and_then(Value::as_bool) != Some(true) {
+            continue;
+        }
+        let factor = p
+            .pointer("/discount/factor")
+            .and_then(Value::as_f64)
+            .filter(|f| *f >= 0.0 && *f <= 1.0);
+        let schedule = p.get("schedule");
+        let parse_hhmm = |s: &str| -> Option<u32> {
+            let mut parts = s.split(':');
+            let h: u32 = parts.next()?.parse().ok()?;
+            let m: u32 = parts.next()?.parse().ok()?;
+            if h < 24 && m < 60 {
+                Some(h * 60 + m)
+            } else {
+                None
+            }
+        };
+        let daily = schedule
+            .and_then(|s| s.get("daily"))
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|d| {
+                        let start = parse_hhmm(d.get("start")?.as_str()?)?;
+                        let end = parse_hhmm(d.get("end")?.as_str()?)?;
+                        Some((start, end))
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let promo = ModelPromotion {
+            factor,
+            priority: p.get("priority").and_then(Value::as_i64).unwrap_or(0),
+            label: p
+                .pointer("/badge/label")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            hint: p
+                .pointer("/hover/textZh")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            valid_from: schedule
+                .and_then(|s| s.get("validFrom"))
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            valid_until: schedule
+                .and_then(|s| s.get("validUntil"))
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            daily,
+        };
+        let Some(ids) = p.get("modelIds").and_then(Value::as_array) else {
+            continue;
+        };
+        for id in ids {
+            if let Some(id) = id.as_str().filter(|s| !s.trim().is_empty()) {
+                out.entry(id.trim().to_string())
+                    .or_default()
+                    .push(promo.clone());
+            }
+        }
+    }
+    out
+}
+
+/// 判断一条促销在给定时刻（已换算为 Asia/Shanghai）是否生效。
+/// 上游所有 `schedule.timezone` 均为 `Asia/Shanghai`（UTC+8，无夏令时）。
+fn promotion_active_at(p: &ModelPromotion, now: &chrono::DateTime<chrono::FixedOffset>) -> bool {
+    if let Some(from) = &p.valid_from {
+        if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(from) {
+            if now < &dt {
+                return false;
+            }
+        }
+    }
+    if let Some(until) = &p.valid_until {
+        if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(until) {
+            if now >= &dt {
+                return false;
+            }
+        }
+    }
+    if !p.daily.is_empty() {
+        let mins = now.hour() * 60 + now.minute();
+        let in_window = p.daily.iter().any(|(start, end)| {
+            if start <= end {
+                *start <= mins && mins < *end
+            } else {
+                mins >= *start || mins < *end
+            }
+        });
+        if !in_window {
+            return false;
+        }
+    }
+    true
+}
+
+/// 当前时刻生效的最高优先级促销（含纯文案活动，仅用于展示官方说明）。
+fn active_promotion<'a>(
+    promotions: &'a [ModelPromotion],
+    now: &chrono::DateTime<chrono::FixedOffset>,
+) -> Option<&'a ModelPromotion> {
+    promotions
+        .iter()
+        .filter(|p| promotion_active_at(p, now))
+        .max_by_key(|p| p.priority)
+}
+
+/// 当前时刻生效的最高优先级数值折扣系数；纯文案活动不参与，没有则为 1.0。
+fn active_promotion_factor(promotions: &[ModelPromotion], now: &chrono::DateTime<chrono::FixedOffset>) -> f64 {
+    promotions
+        .iter()
+        .filter(|p| promotion_active_at(p, now))
+        .filter(|p| p.factor.is_some())
+        .max_by_key(|p| p.priority)
+        .and_then(|p| p.factor)
+        .unwrap_or(1.0)
+}
+
+/// 把基础倍率字符串（如 `"x0.79"`）乘上官方折扣系数，格式化成同风格的展示估算倍率（如 `"x0.40"`）。
+fn apply_credits_factor(credits: &str, factor: f64) -> Option<String> {
+    let s = credits.trim().trim_start_matches('x').trim_start_matches('X');
+    let base: f64 = s.parse().ok()?;
+    if !base.is_finite() || !factor.is_finite() {
+        return None;
+    }
+    let value = (base * factor * 100.0).round() / 100.0;
+    Some(format!("x{value:.2}"))
+}
+
+/// 当前时刻（Asia/Shanghai）的本地时间。
+fn china_now() -> chrono::DateTime<chrono::FixedOffset> {
+    let offset = chrono::FixedOffset::east_opt(8 * 3600).unwrap_or_else(|| *chrono::Local::now().offset());
+    chrono::Utc::now().with_timezone(&offset)
 }
 
 fn model_entry_meta(m: &Value) -> ModelMeta {
@@ -3360,6 +3902,21 @@ fn model_entry_meta(m: &Value) -> ModelMeta {
                 .filter(|a| !a.is_empty())
                 .map(|_| true)
         });
+    let credits = m
+        .get("credits")
+        .and_then(|c| match c {
+            Value::String(s) => Some(s.trim().to_string()),
+            Value::Number(n) => Some(n.to_string()),
+            // 上游偶尔把计费信息包在对象里，如 {"amount": "x0.00"}。
+            Value::Object(o) => o
+                .get("credits")
+                .or_else(|| o.get("amount"))
+                .or_else(|| o.get("value"))
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_string()),
+            _ => None,
+        })
+        .filter(|s| !s.is_empty());
     let non_chat = m
         .get("maxOutputTokens")
         .and_then(Value::as_u64)
@@ -3383,6 +3940,8 @@ fn model_entry_meta(m: &Value) -> ModelMeta {
         supports_images,
         supports_tool_call,
         supports_reasoning,
+        credits,
+        promotions: Vec::new(),
         non_chat,
     }
 }
@@ -3448,6 +4007,7 @@ fn parse_model_ids_raw(v: &Value) -> Vec<String> {
 fn parse_v3_config_models(v: &Value) -> (Vec<String>, HashMap<String, ModelMeta>) {
     let mut meta: HashMap<String, ModelMeta> = HashMap::new();
     let mut catalog: Vec<String> = Vec::new();
+    let promotions = parse_model_promotions(v);
     if let Some(models) = v.pointer("/data/models").and_then(Value::as_array) {
         for m in models {
             let id = model_entry_id(m);
@@ -3456,6 +4016,7 @@ fn parse_v3_config_models(v: &Value) -> (Vec<String>, HashMap<String, ModelMeta>
             }
             let disabled = m.get("disabled").and_then(Value::as_bool) == Some(true);
             let mut entry = model_entry_meta(m);
+            entry.promotions = promotions.get(&id).cloned().unwrap_or_default();
             let non_chat = is_non_chat_model(&id) || entry.non_chat || disabled;
             if disabled {
                 entry.non_chat = true;
@@ -3623,6 +4184,30 @@ fn model_json(id: &str, edition: Edition, meta: Option<&ModelMeta>) -> Value {
         if let Some(v) = m.supports_reasoning {
             item["supports_reasoning"] = json!(v);
         }
+        if let Some(credits) = &m.credits {
+            item["credits"] = json!(credits);
+            let now = china_now();
+            let factor = active_promotion_factor(&m.promotions, &now);
+            if let Some(effective) = apply_credits_factor(credits, factor) {
+                item["effective_credits"] = json!(effective);
+                if factor < 1.0 && effective != credits.as_str() {
+                    item["effective_source"] = json!("official");
+                }
+            }
+            // 当前生效促销的官方说明：纯文案活动只透出原文案，不给出估算倍率。
+            if let Some(promo) = active_promotion(&m.promotions, &now) {
+                if let Some(label) = &promo.label {
+                    item["promotion_label"] = json!(label);
+                }
+                if let Some(hint) = &promo.hint {
+                    item["promotion_hint"] = json!(hint);
+                }
+                item["promotion_numeric"] = json!(promo.factor.is_some());
+            }
+        }
+        if model_routing::zero_price(m) {
+            item["free"] = json!(true);
+        }
     }
     item
 }
@@ -3632,22 +4217,10 @@ async fn list_models(State(st): State<AppState>, headers: HeaderMap) -> Response
     if !check_auth(&headers, &st.endpoint) {
         return unauthorized();
     }
-    match fetch_edition_models(&st.cfg, st.edition).await {
+    match model_routing::catalog(&st.cfg, st.edition, false, None).await {
         Ok(catalog) => {
-            let mut all = merge_extra_models(catalog.ids, &st.endpoint.extra_models);
-            // 受限 key 只列它允许的模型（别名也按其解析后的真实 ID 判定）
             let key_entry = auth_key(&headers, &st.endpoint).flatten();
-            all.retain(|id| {
-                let real = resolve_model_alias(&st.endpoint.aliases, id);
-                model_allowed(key_entry, &real)
-            });
-            // 别名也列进目录：客户端下拉里能直接选到它写死的那个名字。
-            for alias in st.endpoint.aliases.keys() {
-                let alias = alias.trim();
-                if !alias.is_empty() && !all.iter().any(|x| x == alias) {
-                    all.push(alias.to_string());
-                }
-            }
+            let all = model_routing::visible_ids(&st.endpoint, &catalog, key_entry);
             let data: Vec<Value> = all
                 .iter()
                 .map(|id| model_list_item(id, st.edition, &catalog.meta, &st.endpoint.aliases))
@@ -3682,8 +4255,12 @@ fn merge_extra_models(mut upstream: Vec<String>, extra: &[String]) -> Vec<String
 
 /// 客户端模型别名 → 上游真实 ID。精确匹配（模型名大小写敏感），空目标视为没配。
 fn resolve_model_alias(aliases: &HashMap<String, String>, model: &str) -> String {
+    let model = model.trim();
+    if model_routing::reserved(model) {
+        return model.to_string();
+    }
     aliases
-        .get(model.trim())
+        .get(model)
         .map(|s| s.trim())
         .filter(|s| !s.is_empty())
         .unwrap_or(model)
@@ -3700,6 +4277,13 @@ fn model_list_item(
 ) -> Value {
     let target = resolve_model_alias(aliases, id);
     let mut item = model_json(id, edition, meta.get(&target));
+    if local_inference::is_local(&target) {
+        item["local"] = json!(true);
+        item["owned_by"] = json!("localhost");
+    } else if model_routing::is_virtual(&target) {
+        item["virtual"] = json!(true);
+        item["owned_by"] = json!("workbuddy-router");
+    }
     if target != id {
         item["alias_of"] = json!(target);
     }
@@ -3729,7 +4313,6 @@ async fn pick_account_of(cfg: &ProxyConfig, edition: Option<Edition>) -> Option<
     }
     match tokio::time::timeout(Duration::from_secs(30), refresh_account_token(acc.clone())).await {
         Ok(refreshed) if refreshed.get("needs_relogin").and_then(Value::as_bool) != Some(true) => {
-            let _ = upsert_account(&refreshed);
             Some(refreshed)
         }
         Ok(_) => None,
@@ -3904,20 +4487,7 @@ pub async fn fetch_models(edition: Option<String>) -> Result<Value, String> {
     // 两档并行拉，别串行等。「获取模型ID」是用户主动点的，绕过 15 分钟缓存真拉一次；
     // 但上游暂时挂了仍退回 24 小时内的缓存，免得按钮白点。
     let results = futures::future::join_all(
-        list.iter()
-            .map(|e| {
-                let cfg = cfg.clone();
-                async move {
-                    match fetch_edition_models_uncached(&cfg, *e).await {
-                        Ok(catalog) => {
-                            store_models_cache(*e, &catalog);
-                            Ok(catalog)
-                        }
-                        Err(err) => stale_models(*e).ok_or(err),
-                    }
-                }
-            })
-            .collect::<Vec<_>>(),
+        list.iter().map(|e| model_routing::catalog(&cfg, *e, true, None)),
     )
     .await;
 
@@ -3933,12 +4503,7 @@ pub async fn fetch_models(edition: Option<String>) -> Result<Value, String> {
                 // 少了这一步，界面上「获取模型ID」显示的集合会和客户端实际拿到的不一致
                 // （上游那个列表不完整，见 `Endpoint::extra_models`）。
                 let endpoint_cfg = cfg.endpoint(*e);
-                let mut ids = merge_extra_models(catalog.ids, &endpoint_cfg.extra_models);
-                for alias in endpoint_cfg.aliases.keys() {
-                    if !alias.trim().is_empty() && !ids.iter().any(|x| x == alias) {
-                        ids.push(alias.trim().to_string());
-                    }
-                }
+                let ids = model_routing::visible_ids(endpoint_cfg, &catalog, None);
                 let mut meta = json!({});
                 for id in &ids {
                     meta[id.as_str()] = model_list_item(id, *e, &catalog.meta, &endpoint_cfg.aliases);
@@ -4237,6 +4802,11 @@ fn record_usage(meta: &UsageMeta, usage: Option<&Value>, ok: bool) {
     };
 
     bump(&mut doc["byEdition"][key]["total"], prompt, completion, credit, ok);
+
+    // 成功请求记入内存表：「在用」判定不受 recent 100 条截断影响。
+    if ok {
+        note_recent_success(meta.edition, &meta.uid, &meta.model, now_ms());
+    }
 
     if let Some(m) = doc["byEdition"][key]["byAccount"].as_object_mut() {
         let e = m.entry(meta.uid.clone()).or_insert_with(|| {
@@ -4887,18 +5457,20 @@ async fn chat_completions(
     // 🔴 别名必须先于版本防火墙 / 选号 / 出站改写：后续所有判断都认上游真实 ID。
     // 用法：客户端写 `gpt-4o`，入口配 `gpt-4o → deepseek-v4.1-flash`，
     // 到上游时就是真名；用量也记在真名上，便于按模型统计。
-    let mut model = incoming
+    let requested = incoming
         .get("model")
         .and_then(Value::as_str)
-        .unwrap_or("deepseek-v4-flash")
-        .to_string();
-    let resolved = resolve_model_alias(&st.endpoint.aliases, &model);
-    if resolved != model {
-        model = resolved;
-        if let Some(obj) = incoming.as_object_mut() {
-            obj.insert("model".into(), json!(&model));
-        }
+        .unwrap_or("deepseek-v4-flash");
+    let resolved = resolve_model_alias(&st.endpoint.aliases, requested);
+    let key = auth_key(&headers, &st.endpoint).flatten();
+    let (model, require_free) = match model_routing::select(&st.cfg, st.edition, key, &resolved, &incoming).await {
+        Ok(selection) => selection,
+        Err(error) => return model_routing::blocked(&error),
+    };
+    if local_inference::is_local(&model) {
+        return local_inference::chat(&st.endpoint.model_routing, &model, incoming).await;
     }
+    incoming["model"] = json!(&model);
 
     // 🔴 版本防火墙：本入口只服务一个版本。模型名能**唯一确定**属于另一版时，直接拦下并
     // 说清楚该连哪个端口 —— 放它过去只会拿错版本的号去打上游，换回来一句
@@ -5079,7 +5651,13 @@ async fn chat_completions(
         for (k, v) in chat_headers(&acc, device_token.as_deref(), session.as_deref()) {
             req = req.header(k, v);
         }
-        let r = match req.json(&upstream_body).send().await {
+        // 按本次请求的实际账号查价。重试、切换账号都必须重新验证。
+        let Some(result) = model_routing::send_chat(
+            req, &upstream_body, require_free, fetch_v3_catalog(&client, &acc),
+        ).await else {
+            return model_routing::blocked("无法确认当前账号的模型价格为零，已停止发送");
+        };
+        let r = match result {
             Ok(r) => r,
             Err(e) => {
                 // 🔴 连接层失败：**不冷却账号**（原因见 MAX_TRANSPORT_RETRY）。
@@ -5143,14 +5721,19 @@ async fn chat_completions(
         }
         let raw_status = r.status();
         let text = r.text().await.unwrap_or_default();
-        let channel_block = is_channel_block(&text);
+        let failure = UpstreamError::parse(&text);
+        let channel_block = failure.is_channel_block();
+        let restricted = failure.number() == Some(11140);
+        let policy_denied = failure.policy_denied();
+        let retries_disabled = retries_disabled || failure.retry_disabled;
+        let transient = failure.transient_code();
 
         // 🔴 429 / 5xx：**换号重试**（社区实现同样最多 3 次）。
         // 这两类都是「这个号这一刻不行」，换一个号往往立刻就好；
         // 参数错/内容被拦则相反 —— 换号只会把同一个 400 在别的号上再犯一次，
         // 所以那类不在这里处理，走下面的透传路径。
         let is_rate = raw_status.as_u16() == 429;
-        if should_retry_account_error(raw_status, retries_disabled, channel_block, account_retry) {
+        if should_retry_account_error(raw_status, retries_disabled, policy_denied, account_retry) {
             account_retry += 1;
             if is_rate {
                 let cool = st.pool.mark_rate_limited(&uid, lease_edition);
@@ -5196,10 +5779,10 @@ async fn chat_completions(
             eprintln!("[反代] 429/5xx 后没有其他可用账号，直接返回上游错误 (uid={uid})");
         }
         // 🔴 模型侧瞬时故障（11133/11134/14003）：官方归类「模型侧状态」，
-        // 重发即可能成功。**绝不能冷却账号** —— 见 is_transient_model_error。
-        if !channel_block
+        // 重发即可能成功。**绝不能冷却账号** —— 见 UpstreamError::transient_code。
+        if !policy_denied
             && !retries_disabled
-            && is_transient_model_error(&text)
+            && transient.is_some()
             && model_retry < MAX_MODEL_RETRY
         {
             let wait = MODEL_RETRY_BACKOFF_MS[model_retry];
@@ -5232,7 +5815,7 @@ async fn chat_completions(
         // 替代之前那坨双层转义的原始 JSON。
         // 429 是限流的通用状态码，不同上游的错误码不一定都是 60004；
         // 「429 + 能解析出重置时间」同样按频率超限处理。
-        let rate_limited_until = if channel_block {
+        let rate_limited_until = if policy_denied {
             None
         } else {
             rate_limit_reset_ms(&text).or_else(|| {
@@ -5278,7 +5861,7 @@ async fn chat_completions(
         // 本次实际生效的风控冷却时长，声明在分支外供下面的错误文案复用
         // （递增序列 3h/6h/12h/24h，每次不同）。
         let mut restricted_cool = Duration::from_secs(0);
-        if raw_status.is_client_error() {
+        if raw_status.is_client_error() || restricted {
             // 🔴 11128 渠道校验**不能冷却账号**。
             //
             // 2026-10-17 实测（国际版 5 个号 + 国内版 3 个号，同 token 同 payload）：
@@ -5291,9 +5874,6 @@ async fn chat_completions(
             //   冻号不会让它变好，只会把本来能读接口的号也从池里摘掉：
             //   以前一次坏请求就能把 5 个国际版号全冻 120 秒，
             //   客户端随即收到「国际版的账号当前都不可用」，而这 5 个号其实一个都没坏。
-            let blocked = is_channel_block(&text);
-            let transient = is_transient_model_error(&text);
-            let restricted = is_account_restricted(&text);
             let edge_401 = is_edge_gateway_html_401(raw_status, &text);
             if restricted {
                 // 🔴 风控限制：递增冷却 + 不再重试。用 120 秒冷却去等它，
@@ -5313,12 +5893,11 @@ async fn chat_completions(
                      **不冷却账号、不刷新 token**，交由后续请求/刷新判定 \
                      (model={model}, uid={uid})"
                 );
-            } else if blocked {
+            } else if channel_block {
                 eprintln!(
-                    "[反代] 上游 chat 端点拒绝该请求（11128 渠道校验），**不冷却账号** \
-                     —— 这是端点级策略拦截，账号本身有效 (model={model}, uid={uid})"
+                    "[反代] 上游策略拒绝该请求，不重发、不冷却账号 (model={model}, uid={uid})"
                 );
-            } else if transient {
+            } else if transient.is_some() {
                 // 模型侧状态问题：重试 {MAX_MODEL_RETRY} 次仍失败，号还是好的，
                 // 冻它只会让下一次请求换到一个同样会撞故障窗口的号。
                 eprintln!(
@@ -5339,66 +5918,37 @@ async fn chat_completions(
         // 渠道拒绝优先分类：它不是账号频率限制，即使上游状态码异常也不能冷却账号。
         let message = if channel_block {
             channel_block_error_message(edition_label, raw_status.as_u16(), retries_disabled)
-        } else if raw_status.as_u16() == 429 {
+        } else if raw_status.as_u16() == 429 && !policy_denied {
             format!(
                 "账号「{account_name}」请求过于频繁（HTTP 429），已临时冷却该账号，请稍后重试。"
             )
-        } else if is_edge_gateway_html_401(raw_status, &text) {
-            // 不要把这页 HTML 原样回给客户端：用户只会看到一坨 openresty 标签，
-            // 误以为是自己参数/账号的问题。把「是什么、怎么办」说清楚。
-            format!(
-                "上游网关拒绝了该会话（HTTP 401，APISIX/openresty 边缘页）。\n\
-                 这不是本地 token 过期，也不是参数写错 —— 通常是上游风控认为\
-                 「请求形态不像官方桌面端」，在首条请求放行后吊销了整个会话\
-                 （随后刷新会返回 12153 `refresh token revoked`）。\n\
-                 本版本已按官方桌面端形态出站（国内版 chat 走 www.workbuddy.cn + 精简头族），\
-                 请先直接重发一次；仍失败再到账号页重新扫码登录。\n\
-                 若重登后「只成功一条就 401」再次出现，请把本段连同上游 requestId 反馈给作者。"
-            )
-        } else if is_transient_model_error(&text) {
+        } else if !policy_denied && is_edge_gateway_html_401(raw_status, &text) {
+            "上游网关返回 HTTP 401，暂时无法确认会话是否失效。请暂停自动请求，先在官方客户端核对登录状态。若账号页明确显示会话已吊销，请重新扫码授权。".to_string()
+        } else if let Some(code_label) = transient {
             // 官方文档对 11133/11134/14003 的处置建议就是「新开会话或切换模型重试」。
             // 我们已经退避重试过 {model_retry} 次，仍未恢复。
-            let code_label = transient_code(&text).unwrap_or("11133");
             format!(
                 "上游模型侧暂时异常（code {code_label}），已自动退避重试 {model_retry} 次仍未恢复。\
                  这不是你的参数写错，也不是账号失效 —— 官方把这类码归为「模型侧状态」。\
                  建议：① 换个模型再发（最有效）；② 新开一个会话；③ 稍等十几秒重试。\
                  当前会话若已连续失败，换模型往往立刻恢复。"
             )
-        } else if is_account_restricted(&text) {
-            // 结论要说得直白：这是账号被限制，不是我们发得不对，重发也没用。
-            // 恢复窗口与申诉渠道取自腾讯云开发者社区对 11140 的官方口径。
-            let trace = upstream_request_id(&text)
-                .map(|id| format!("\nTrace ID：{id}   ← 申诉时务必附上，客服靠它定位具体请求"))
+        } else if restricted {
+            let trace = failure.request_id.as_deref()
+                .map(|id| format!(" 提交工单时请附上 Trace ID {id}。"))
                 .unwrap_or_default();
             format!(
-                "账号「{account_name}」被{edition_label}上游**风控限制**了\
-                 （HTTP 403 / code 11140，上游原文：Your account has been restricted \
-                 due to unusual activity）。{trace}\n\
-                 判定依据：同一个 token 读模型清单仍返回 200（说明登录态有效、账号没被注销），\
-                 只有对话接口被拦——这是账号级的使用限制，不是网络、不是参数、也不是频率超限。\n\
-                 已把该账号冷却 {cooldown_h} 小时不再自动选用，到期会再试一次。\n\
-                 实证补充（2026-10-29 本机）：换出口 IP 仍然 403，说明限制绑的是**账号、不是 IP**；\
-                 且已有账号等待 **2 天** 仍未恢复 —— 所以别指望「等几小时就好」。\n\
-                 能做的只有申诉：客户端「设置 → 帮助与反馈」提交工单，或发邮件到 \
-                 workbuddy_ai@tencent.com，**标题和正文都要写上上面的 Trace ID**。\n\
-                 期间建议先用国内版入口（国内版账号目前正常）。",
+                "{edition_label}上游限制了账号「{account_name}」的访问（HTTP {status_code}，code 11140）。\
+                 已停止重试并暂停选用该账号 {cooldown_h} 小时。请通过官方客户端的帮助与反馈确认限制原因。{trace}",
+                status_code = raw_status.as_u16(),
                 cooldown_h = restricted_cool.as_secs() / 3600,
             )
         } else {
-            return normalized_upstream_error_response(status, &text);
+            return failure.response(status, &text);
         };
-        return (
-            status,
-            Json(json!({
-                "error": {
-                    "message": message,
-                    "type": "upstream_error",
-                    "provider_error": text,
-                }
-            })),
-        )
-            .into_response();
+        let mut error = failure.normalized(&text);
+        error["error"]["message"] = json!(message);
+        return (status, Json(error)).into_response();
     };
 
     if want_stream {
@@ -5604,14 +6154,14 @@ async fn run_endpoint_until(
     pool: Arc<Pool>,
     cfg: Arc<ProxyConfig>,
     shutdown: tokio::sync::oneshot::Receiver<()>,
-    ready: std::sync::mpsc::Sender<Result<(), String>>,
+    ready: std::sync::mpsc::Sender<Result<SocketAddr, String>>,
 ) -> Result<(), String> {
     let addr: SocketAddr = endpoint
         .listen
         .parse()
         .map_err(|_| format!("监听地址无效: {}", endpoint.listen))?;
-    // 这一版一个号都没有就别起了 —— 起来了也只会每次请求都 503。
-    if !pool.has_edition(edition) {
+    // 本机推理独立于云端账号池，允许在空账号库上启动。
+    if !endpoint.model_routing.has_local() && !pool.has_edition(edition) {
         let msg = format!(
             "没有可用的{}账号：账号库为空、都需重新登录，或不在参与名单里",
             edition.label()
@@ -5633,11 +6183,12 @@ async fn run_endpoint_until(
             return Err(msg);
         }
     };
+    let addr = listener.local_addr().map_err(|error| error.to_string())?;
     println!(
         "[反代] {} 已启动 http://{addr}  (POST /v1/chat/completions)",
         edition.label()
     );
-    let _ = ready.send(Ok(()));
+    let _ = ready.send(Ok(addr));
     axum::serve(listener, router(st))
         .with_graceful_shutdown(async {
             let _ = shutdown.await;
@@ -5654,7 +6205,7 @@ pub async fn run_proxy_server(cfg: ProxyConfig) -> Result<(), String> {
     let endpoint = cfg.endpoint(edition).clone();
     let pool = Arc::new(Pool::new(eligible_accounts(&cfg)));
     let (_shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
-    let (ready_tx, _ready_rx) = std::sync::mpsc::channel::<Result<(), String>>();
+    let (ready_tx, _ready_rx) = std::sync::mpsc::channel();
     run_endpoint_until(edition, endpoint, pool, Arc::new(cfg), shutdown_rx, ready_tx).await
 }
 
@@ -5709,6 +6260,17 @@ fn eligible_accounts(cfg: &ProxyConfig) -> Vec<(String, Edition)> {
     out
 }
 
+/// 某一版入口当前参与反代的账号（按 `accounts.json` 顺序，已剔除需要重登 /
+/// 凭据加密 / 未勾选的号）。供「临期积分」扫描复用同一份名单，避免扫到
+/// 根本不会进池的账号。
+pub(crate) fn proxy_accounts_for_config(edition: Edition, cfg: &ProxyConfig) -> Vec<Value> {
+    let allowed = &cfg.endpoint(edition).accounts;
+    load_accounts()
+        .into_iter()
+        .filter(|a| proxy_ineligible_reason(edition, a, allowed).is_none())
+        .collect()
+}
+
 /// 供桌面端调用：读配置，把**已启用**的入口都在后台起起来。
 pub fn spawn_from_config() {
     let cfg = load_proxy_config();
@@ -5732,10 +6294,20 @@ pub fn spawn_from_config() {
 
 /// 一个入口的运行态。
 struct EndpointRuntime {
+    pool: Arc<Pool>,
+    import_revision: String,
     /// 记下来是为了状态查询 / 日志能说出「哪个地址在跑」。
     listen: String,
     shutdown: Option<tokio::sync::oneshot::Sender<()>>,
     thread: Option<std::thread::JoinHandle<()>>,
+}
+
+/// 返回指定版本当前运行中的池（若尚未启动或已停止返回 None）。
+fn active_pool_for(edition: Edition) -> Option<Arc<Pool>> {
+    let map = runtimes().lock().ok()?;
+    let runtime = map.get(&edition)?;
+    runtime.thread.as_ref().filter(|thread| !thread.is_finished())?;
+    Some(Arc::clone(&runtime.pool))
 }
 
 fn runtimes() -> &'static Mutex<HashMap<Edition, EndpointRuntime>> {
@@ -5766,6 +6338,15 @@ pub fn running_endpoints() -> Vec<(Edition, String)> {
     v
 }
 
+/// An edited config file need not match the listener still running on the same port.
+pub fn running_with_revision(edition: Edition, revision: &str) -> bool {
+    runtimes().lock().is_ok_and(|map| {
+        map.get(&edition).is_some_and(|rt| {
+            rt.import_revision == revision && rt.thread.as_ref().is_some_and(|th| !th.is_finished())
+        })
+    })
+}
+
 /// 起一个入口（非阻塞）。
 fn start_endpoint(
     edition: Edition,
@@ -5783,8 +6364,10 @@ fn start_endpoint(
         .map_err(|_| format!("监听地址无效: {}", endpoint.listen))?;
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
-    let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<(), String>>();
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
     let listen = endpoint.listen.clone();
+    let import_revision = endpoint.import_revision(edition);
+    let runtime_pool = Arc::clone(&pool);
 
     let thread = std::thread::Builder::new()
         .name(format!("wb-api-proxy-{}", edition.key()))
@@ -5811,12 +6394,14 @@ fn start_endpoint(
         .map_err(|e| format!("无法启动反代线程: {e}"))?;
 
     match ready_rx.recv_timeout(Duration::from_secs(10)) {
-        Ok(Ok(())) => {
+        Ok(Ok(_)) => {
             if let Ok(mut m) = runtimes().lock() {
                 m.insert(
                     edition,
                     EndpointRuntime {
+                        pool: runtime_pool,
                         listen,
+                        import_revision,
                         shutdown: Some(shutdown_tx),
                         thread: Some(thread),
                     },
@@ -5874,7 +6459,9 @@ fn apply_endpoint(cfg: &ProxyConfig, edition: Edition) -> Result<(), String> {
         if let Some(tx) = runtime.shutdown.take() { let _ = tx.send(()); }
         if let Some(thread) = runtime.thread.take() { let _ = thread.join(); }
     }
-    if !endpoint.enabled { return Ok(()); }
+    if !endpoint.enabled {
+        return Ok(());
+    }
     let pool = Arc::new(Pool::new(eligible_accounts(cfg)));
     start_endpoint(edition, endpoint, pool, Arc::new(cfg.clone()))
 }
@@ -5975,7 +6562,7 @@ mod tests {
     #[test]
     fn normalized_provider_error_keeps_message_code_and_exact_original_body() {
         let raw = r#"{"code":11102,"msg":"model not found","displayMsg":{"en":"Model is unavailable"},"requestId":"fixture-id"}"#;
-        let response = normalize_upstream_error(raw);
+        let response = UpstreamError::parse(raw).normalized(raw);
         assert_eq!(response["error"]["type"], "upstream_error");
         assert_eq!(response["error"]["message"], "model not found");
         assert_eq!(response["error"]["code"], 11102);
@@ -5985,7 +6572,7 @@ mod tests {
     #[test]
     fn normalized_openai_error_keeps_standard_fields_and_raw_body() {
         let raw = r#"{"error":{"message":"bad request","code":"invalid_argument"}}"#;
-        let response = normalize_upstream_error(raw);
+        let response = UpstreamError::parse(raw).normalized(raw);
         assert_eq!(response["error"]["message"], "bad request");
         assert_eq!(response["error"]["code"], "invalid_argument");
         assert_eq!(response["error"]["provider_error"], raw);
@@ -5993,10 +6580,8 @@ mod tests {
 
     #[test]
     fn normalized_upstream_error_keeps_the_provider_http_status() {
-        let response = normalized_upstream_error_response(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            r#"{"code":11102,"msg":"model not found"}"#,
-        );
+        let raw = r#"{"code":11102,"msg":"model not found"}"#;
+        let response = UpstreamError::parse(raw).response(StatusCode::UNPROCESSABLE_ENTITY, raw);
         assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
     }
 
@@ -6423,7 +7008,7 @@ mod tests {
     #[test]
     fn channel_refusal_is_not_retried_or_routed_to_another_account() {
         let refusal = r#"{"code":11128,"msg":"Illegal API invocation from an unapproved channel"}"#;
-        assert!(is_channel_block(refusal));
+        assert!(UpstreamError::parse(refusal).is_channel_block());
         assert!(!should_retry_account_error(
             StatusCode::TOO_MANY_REQUESTS,
             false,
@@ -6456,6 +7041,9 @@ mod tests {
         assert!(!upstream_retry_disabled(&json!({"retry_policy": {"retry": true}})));
         assert!(!upstream_retry_disabled(&json!({"retry_policy": {"retry": "false"}})));
         assert!(!upstream_retry_disabled(&json!({"model": "m"})));
+        let wrapped = UpstreamError::parse(r#"{"error":{"code":"11133","retry_policy":{"retry":false}}}"#);
+        assert!(wrapped.retry_disabled);
+        assert!(!should_retry_account_error(StatusCode::BAD_GATEWAY, wrapped.retry_disabled, false, 0));
     }
 
     #[test]
@@ -6472,29 +7060,30 @@ mod tests {
     fn upstream_code_must_be_anchored_not_substring() {
         // requestId 里含 11128，但真实业务码是 11133 → 不是渠道校验
         let sneaky = r#"{"code":11133,"msg":"x","requestId":"111280000000000000046302613c7e69"}"#;
-        assert!(has_upstream_code(sneaky, "11133"));
-        assert!(!has_upstream_code(sneaky, "11128"), "不能因为 requestId 里有 11128 就误判");
-        assert!(!is_channel_block(sneaky), "11133 不应被当成渠道校验");
-
-        // 带空格 / 带不带引号的常见写法都要认
-        assert!(has_upstream_code(r#"{"code": 11133}"#, "11133"));
-        assert!(has_upstream_code(r#"{"code":11133}"#, "11133"));
-        assert!(!has_upstream_code(r#"{"msg":"11133"}"#, "11133"), "只是 msg 里出现数字不算");
+        let error = UpstreamError::parse(sneaky);
+        assert_eq!(error.number(), Some(11133));
+        assert!(!error.is_channel_block(), "不能因为 requestId 里有 11128 就误判");
+        for body in [r#"{"code": 11133}"#, r#"{"code":11133}"#, r#"{"code":"11133"}"#] {
+            assert_eq!(UpstreamError::parse(body).number(), Some(11133));
+        }
+        assert_eq!(UpstreamError::parse(r#"{"msg":"11133"}"#).number(), None);
+        assert!(!UpstreamError::parse(r#"{"message":"{\"requestId\":\"11128\"}"}"#).policy_denied());
     }
 
-    /// 11133 / 11134 / 14003 属于「模型侧瞬时故障」，靠重试解决，不是账号问题。
     #[test]
     fn transient_model_errors_are_recognized() {
         let real = r#"{"code":11133,"msg":"the request parameters were rejected by the model provider","extError":{"code":"1210"}}"#;
-        assert!(is_transient_model_error(real));
-        assert_eq!(transient_code(real), Some("11133"));
-        assert!(is_transient_model_error(r#"{"code":11134}"#));
-        assert!(is_transient_model_error(r#"{"code":14003}"#));
-        // 别的码不能落进这一类
-        assert!(!is_transient_model_error(r#"{"code":11128,"msg":"request illegal"}"#));
-        assert!(!is_transient_model_error(r#"{"code":60004,"msg":"频率限制"}"#));
-        assert!(!is_transient_model_error(r#"{"code":11102}"#));
-        assert_eq!(transient_code(r#"{"code":11102}"#), None);
+        assert_eq!(UpstreamError::parse(real).transient_code(), Some(11133));
+        assert_eq!(UpstreamError::parse(r#"{"code":11134}"#).transient_code(), Some(11134));
+        assert_eq!(UpstreamError::parse(r#"{"code":14003}"#).transient_code(), Some(14003));
+        for body in [
+            r#"{"code":11128,"msg":"request illegal"}"#,
+            r#"{"code":60004,"msg":"频率限制"}"#,
+            r#"{"code":11102}"#,
+            r#"{"code":11133,"msg":"Unapproved channel"}"#,
+        ] {
+            assert_eq!(UpstreamError::parse(body).transient_code(), None);
+        }
     }
 
     /// 🔴🔴 出站头必须同时带齐三个会话 ID。
@@ -6686,26 +7275,19 @@ mod tests {
         );
     }
 
-    /// 🔴 `11140` 与 `11128` 的 `msg` **完全一样**（都是 `request illegal`），
-    /// 只能靠 `code` 分辨，且两者的处置相反：
-    /// - 11128：改负载可能过（渠道校验）
-    /// - 11140：改什么都没用（账号被风控限制），必须长冷却
+    // 这两种拒绝可能使用相同的 message，必须以业务码为准。
     #[test]
     fn restricted_11140_is_distinguished_from_channel_11128() {
-        let restricted = r#"{"code":11140,"msg":"request illegal","displayMsg":{"en":"Your account has been restricted due to unusual activity"}}"#;
-        let channel = r#"{"code":11128,"msg":"request illegal","displayMsg":{"zh":"这次调用没通过渠道校验"}}"#;
-
-        assert!(is_account_restricted(restricted), "11140 必须识别为风控限制");
-        assert!(!is_account_restricted(channel), "11128 不能被误判成风控限制");
-
-        // 反向：11140 不属于渠道校验，也不属于模型侧瞬时故障
-        assert!(!is_channel_block(restricted), "11140 不该被当成 11128");
-        assert!(!is_transient_model_error(restricted), "11140 不该被当成重试类");
-
-        // 别的码都不算
-        assert!(!is_account_restricted(r#"{"code":11133}"#));
-        assert!(!is_account_restricted(r#"{"code":401,"msg":"unauthorized"}"#));
-        assert!(!is_account_restricted(""));
+        let restricted = UpstreamError::parse(r#"{"code":11140,"msg":"request illegal"}"#);
+        let channel = UpstreamError::parse(r#"{"code":11128,"msg":"request illegal"}"#);
+        assert_eq!(restricted.number(), Some(11140));
+        assert!(restricted.policy_denied());
+        assert!(!restricted.is_channel_block());
+        assert!(restricted.transient_code().is_none());
+        assert!(channel.is_channel_block());
+        for body in [r#"{"code":11133}"#, r#"{"code":401,"msg":"unauthorized"}"#, ""] {
+            assert!(!UpstreamError::parse(body).policy_denied());
+        }
     }
 
     /// 风控冷却必须**递增**且封顶，成功出字后清零重来。
@@ -6741,15 +7323,15 @@ mod tests {
     fn extracts_upstream_trace_id_for_appeal() {
         let real = r#"{"code":11140,"msg":"request illegal","requestId":"9d5bc5fd-3e04-4752-8e13-a8d4cf28767e","displayMsg":{"en":"..."}}"#;
         assert_eq!(
-            upstream_request_id(real).as_deref(),
+            UpstreamError::parse(real).request_id.as_deref(),
             Some("9d5bc5fd-3e04-4752-8e13-a8d4cf28767e"),
             "必须原样取出 requestId（Trace ID）"
         );
         // 没有该字段 / 空体 → None，不能 panic
-        assert_eq!(upstream_request_id(r#"{"code":11128}"#), None);
-        assert_eq!(upstream_request_id(""), None);
+        assert_eq!(UpstreamError::parse(r#"{"code":11128}"#).request_id, None);
+        assert_eq!(UpstreamError::parse("").request_id, None);
         // 值为空串也不算有效
-        assert_eq!(upstream_request_id(r#"{"requestId":""}"#), None);
+        assert_eq!(UpstreamError::parse(r#"{"requestId":""}"#).request_id, None);
     }
 
     /// 国内版渠道指纹必须**主动**清洗，且边界严格对齐上游实测判据。
@@ -7122,18 +7704,43 @@ mod tests {
     }
 
     #[test]
+    fn wrapped_denials_take_precedence_over_transient_and_http_codes() {
+        for (raw, expected) in [
+            (r#"{"code":"11128","error":{"code":11133}}"#, json!("11128")),
+            (r#"{"code":502,"message":"{\"code\":11128}"}"#, json!(11128)),
+            (r#"400: {"error":{"message":"{\"code\":\"11128\"}"}}"#, json!("11128")),
+            (r#"{"code":11128,"error":{"errorCode":"11140"}}"#, json!("11140")),
+        ] {
+            let failure = UpstreamError::parse(raw);
+            assert!(failure.policy_denied(), "{raw}");
+            assert!(failure.transient_code().is_none(), "{raw}");
+            assert!(!should_retry_account_error(StatusCode::BAD_GATEWAY, false, failure.policy_denied(), 0));
+            let error = failure.normalized(raw);
+            assert_eq!(error["error"]["code"], expected, "{raw}");
+            assert_eq!(error["error"]["provider_error"], raw);
+        }
+    }
+
+    #[test]
     fn detects_channel_block_from_upstream_body() {
         let real = r#"400: {"message":"{\"code\":11128,\"msg\":\"Illegal API invocation from an unapproved channel\",\"requestId\":\"000000000000000046302613c7e69e4d\"}","type":"upstream_error"}"#;
-        assert!(is_channel_block(real), "真实响应体必须命中");
+        assert!(UpstreamError::parse(real).is_channel_block(), "真实响应体必须命中");
 
         // 只带码、或只带 msg 的变体也要认。
-        assert!(is_channel_block(r#"{"code":11128}"#));
-        assert!(is_channel_block("Illegal API invocation from an unapproved channel"));
+        assert!(UpstreamError::parse(r#"{"code":11128}"#).is_channel_block());
+        for body in [r#"{"code" : "11128"}"#, r#"{"error":{"code":  11128}}"#] {
+            let error = UpstreamError::parse(body);
+            assert!(error.is_channel_block());
+            assert_ne!(error.normalized(body)["error"]["code"], Value::Null);
+        }
+        assert!(!UpstreamError::parse(r#"{"code":111280}"#).is_channel_block());
+        assert!(!UpstreamError::parse(r#"{"code":"11140","msg":"request illegal"}"#).is_channel_block());
+        assert!(UpstreamError::parse("Illegal API invocation from an unapproved channel").is_channel_block());
 
         // 🔴 不能误伤：别的错误码（含恰好包含 11128 之外的数字串）都算普通失败。
-        assert!(!is_channel_block(r#"{"code":11102,"msg":"service info not found"}"#));
-        assert!(!is_channel_block(r#"{"code":11101,"msg":"unsupported content type"}"#));
-        assert!(!is_channel_block(""));
+        assert!(!UpstreamError::parse(r#"{"code":11102,"msg":"service info not found"}"#).is_channel_block());
+        assert!(!UpstreamError::parse(r#"{"code":11101,"msg":"unsupported content type"}"#).is_channel_block());
+        assert!(!UpstreamError::parse("").is_channel_block());
     }
 
     /// 净化只作用于 system 消息，user / assistant 的内容一个字都不能少。
@@ -7440,7 +8047,7 @@ mod tests {
         let pool = Pool::new(vec![("u1".to_string(), Edition::International)]);
         // 模拟「被 11128 拦过」：新逻辑下这条路径不该调 mark_failed。
         // 反向验证判据：只要 is_channel_block 命中，调用方就跳过 mark_failed。
-        assert!(is_channel_block(r#"{"code":11128,"msg":"request illegal"}"#));
+        assert!(UpstreamError::parse(r#"{"code":11128,"msg":"request illegal"}"#).is_channel_block());
         assert_eq!(
             pool.next_uid_of(Some(Edition::International), None).as_deref(),
             Some("u1"),
@@ -7531,7 +8138,7 @@ mod tests {
         ]));
         for _ in 0..2 {
             let guard = pool
-                .pick_excluding(Some(Edition::Domestic), None, None, 0.0, Some("active"))
+                .pick_excluding(Some(Edition::Domestic), None, None, 0.0, Some("active"), None)
                 .expect("应有备用号");
             assert_eq!(guard.uid(), "spare");
             drop(guard);
@@ -7539,7 +8146,7 @@ mod tests {
         // 只剩被排除的号时，排除后必须返回 None（由调用方决定是否降级）。
         let only_active = Arc::new(Pool::new(vec![("active".to_string(), Edition::Domestic)]));
         assert!(only_active
-            .pick_excluding(Some(Edition::Domestic), None, None, 0.0, Some("active"))
+            .pick_excluding(Some(Edition::Domestic), None, None, 0.0, Some("active"), None)
             .is_none());
     }
 
@@ -7575,6 +8182,83 @@ mod tests {
                 .as_deref(),
             Some("u1")
         );
+    }
+
+    #[test]
+    fn expiry_priority_respects_existing_sessions_exclusions_and_model_cooldowns() {
+        let edition = Edition::Domestic;
+        let pool = Arc::new(Pool::new(vec![
+            ("regular".into(), edition),
+            ("early".into(), Edition::International),
+            ("early".into(), edition),
+        ]));
+        let ranked = ["early".to_string()];
+        let pick = |session: Option<&str>, excluded: Option<&str>| {
+            pool.pick_excluding(
+                Some(edition), Some("model-a"), session, 0.0, excluded, Some(&ranked),
+            ).unwrap()
+        };
+        let first = pick(None, None);
+        assert_eq!(first.uid(), "early");
+        assert_eq!(first.edition(), edition);
+        drop(first);
+        assert_eq!(pick(Some("existing"), Some("early")).uid(), "regular");
+        assert_eq!(pick(Some("existing"), None).uid(), "regular");
+        pool.mark_model_failed_until("early", edition, "model-a", now_ms_i64() + 60_000);
+        assert_eq!(pick(None, None).uid(), "regular");
+        assert_eq!(pool.model_cooldowns_for("early", edition)[0].0, "model-a");
+        assert!(pool.model_cooldowns_for("early", Edition::International).is_empty());
+    }
+
+    #[test]
+    fn expiry_priority_roundtrips_thresholds_without_rewriting_legacy_defaults() {
+        let mut endpoint: Endpoint = serde_json::from_value(json!({"enabled": true})).unwrap();
+        assert_eq!(endpoint.expiry_priority.low_credit_threshold, 50.0);
+        assert!(serde_json::to_value(&endpoint).unwrap().get("expiry_priority").is_none());
+        for threshold in [0.0, 12.5, 50.0] {
+            endpoint.expiry_priority = ExpiryPriorityConfig {
+                enabled: true,
+                deadline: "2099-12-31".into(),
+                low_credit_threshold: threshold,
+            };
+            let saved = serde_json::to_vec(&endpoint).unwrap();
+            let restored: Endpoint = serde_json::from_slice(&saved).unwrap();
+            assert_eq!(restored.expiry_priority, endpoint.expiry_priority);
+        }
+    }
+
+    #[test]
+    fn attempt_order_uses_priority_then_rotates_the_rest() {
+        let slots = vec![
+            ("a".to_string(), Edition::Domestic),
+            ("b".to_string(), Edition::Domestic),
+            ("c".to_string(), Edition::Domestic),
+        ];
+        // 关闭临期优先：按 cursor 匀速轮转
+        assert_eq!(attempt_order(&slots, None, 0), vec![0, 1, 2]);
+        assert_eq!(attempt_order(&slots, None, 1), vec![1, 2, 0]);
+        // 开启：临期顺序在前；cursor 对应账号已在序列中，剩余账号按轮转补后面
+        let priority = vec!["c".to_string(), "a".to_string()];
+        assert_eq!(attempt_order(&slots, Some(&priority), 0), vec![2, 0, 1]);
+        assert_eq!(attempt_order(&slots, Some(&priority), 1), vec![2, 0, 1]);
+        // 快照里没有的账号（如新加的）也能被兜底排进来，不会被漏掉
+        let stale = vec!["removed".to_string()];
+        assert_eq!(attempt_order(&slots, Some(&stale), 2), vec![2, 0, 1]);
+        // 空池：返回空序列而不是 panic
+        assert!(attempt_order(&[], None, 3).is_empty());
+        assert!(attempt_order(&[], Some(&priority), 0).is_empty());
+    }
+
+    #[test]
+    fn attempt_order_keeps_same_uid_in_two_editions_distinct() {
+        // 两版可能同 uid：按 uid 匹配时两个槽位都要排在前面，且各自只出现一次
+        let slots = vec![
+            ("x".to_string(), Edition::Domestic),
+            ("x".to_string(), Edition::International),
+            ("y".to_string(), Edition::International),
+        ];
+        let order = attempt_order(&slots, Some(&["x".to_string()]), 0);
+        assert_eq!(order, vec![0, 1, 2]);
     }
 
     /// 复现线上的 400：客户端把附件当 `{"type":"file"}` 发过来，
@@ -8163,6 +8847,122 @@ mod tests {
         assert_eq!(rich["supports_tool_call"], false);
         assert_eq!(rich["owned_by"], "workbuddy-intl");
         assert!(rich.get("max_output_tokens").is_none());
+        assert!(rich.get("credits").is_none());
+        assert!(rich.get("free").is_none());
+    }
+
+    /// 仅目录明确零价时显示免费，历史模型名不代表当前价格。
+    #[test]
+    fn model_json_marks_free_models_without_changing_existing_fields() {
+        let free_meta = model_entry_meta(&json!({
+            "name": "Hy4.1 Flash Free",
+            "credits": "x0.00",
+            "maxInputTokens": 128000
+        }));
+        assert_eq!(free_meta.credits.as_deref(), Some("x0.00"));
+        let free = model_json("hy4.1-flash", Edition::Domestic, Some(&free_meta));
+        assert_eq!(free["credits"], "x0.00");
+        assert_eq!(free["free"], true);
+        assert_eq!(free["name"], "Hy4.1 Flash Free");
+        assert_eq!(free["context_length"], 128000);
+        assert_eq!(free["owned_by"], "workbuddy-cn");
+
+        let paid_meta = model_entry_meta(&json!({"credits": "x0.03"}));
+        let paid = model_json("hy4.1-flash-paid", Edition::Domestic, Some(&paid_meta));
+        assert_eq!(paid["credits"], "x0.03");
+        assert!(paid.get("free").is_none());
+
+        let legacy = model_json("hy4-flash-free", Edition::Domestic, None);
+        assert!(legacy.get("free").is_none());
+        assert!(model_json("wb-lite", Edition::Domestic, Some(&paid_meta)).get("free").is_none());
+        assert!(legacy.get("credits").is_none());
+    }
+
+    /// 折扣倍率按 Asia/Shanghai 当前时刻生效，跨午夜时段与过期活动都不误算。
+    #[test]
+    fn model_json_effective_credits_respects_schedule() {
+        let config = json!({
+            "data": {
+                "models": [{"id": "glm-5.2", "credits": "x0.79"}],
+                "modelPromotions": [
+                    {
+                        "id": "night", "enabled": true, "priority": 100,
+                        "discount": {"factor": 0.5, "discountedCredits": "0.50x"},
+                        "modelIds": ["glm-5.2"],
+                        "schedule": {"timezone": "Asia/Shanghai", "daily": [{"start": "23:00", "end": "7:50"}]}
+                    },
+                    {
+                        "id": "expired", "enabled": true, "priority": 200,
+                        "discount": {"factor": 0.2},
+                        "modelIds": ["glm-5.2"],
+                        "schedule": {
+                            "timezone": "Asia/Shanghai",
+                            "validFrom": "2026-10-02T00:00:00+08:00",
+                            "validUntil": "2026-10-08T00:00:00+08:00"
+                        }
+                    }
+                ]
+            }
+        });
+        let (_, meta) = parse_v3_config_models(&config);
+        let m = &meta["glm-5.2"];
+        let cn = |h, min| {
+            chrono::DateTime::parse_from_rfc3339(&format!("2026-12-25T{h:02}:{min:02}:00+08:00"))
+                .unwrap()
+        };
+        assert_eq!(active_promotion_factor(&m.promotions, &cn(23, 30)), 0.5);
+        assert_eq!(active_promotion_factor(&m.promotions, &cn(2, 0)), 0.5);
+        assert_eq!(active_promotion_factor(&m.promotions, &cn(12, 0)), 1.0);
+        assert_eq!(apply_credits_factor("x0.79", 0.5).as_deref(), Some("x0.40"));
+        assert_eq!(apply_credits_factor("x0.79", 1.0).as_deref(), Some("x0.79"));
+        assert_eq!(apply_credits_factor("x0.00", 0.0).as_deref(), Some("x0.00"));
+    }
+
+    /// 纯文案促销（无 discount.factor）不猜测估算倍率，只透出官方说明；带 factor 的才折算。
+    #[test]
+    fn model_json_promotion_copy_only_does_not_guess_discount() {
+        let config = json!({
+            "data": {
+                "models": [
+                    {"id": "some-model", "credits": "x0.11"},
+                    {"id": "glm-5.2", "credits": "x0.79"}
+                ],
+                "modelPromotions": [
+                    {
+                        "id": "any-copy-only-promo", "enabled": true, "priority": 50,
+                        "badge": {"label": "夜间折扣"},
+                        "modelIds": ["some-model"],
+                        "hover": {"textZh": "周一至周五 09:00–12:00、14:00–18:00 属高峰原价，非高峰期积分5折"},
+                        "schedule": {"timezone": "Asia/Shanghai", "daily": [{"start": "0:00", "end": "23:59"}]}
+                    },
+                    {
+                        "id": "glm-52-night-discount-202607", "enabled": true, "priority": 100,
+                        "discount": {"factor": 0.5, "discountedCredits": "0.50x"},
+                        "modelIds": ["glm-5.2"],
+                        "schedule": {"timezone": "Asia/Shanghai", "daily": [{"start": "23:00", "end": "7:50"}]}
+                    }
+                ]
+            }
+        });
+        let (_, meta) = parse_v3_config_models(&config);
+        let cn = |h, min| {
+            chrono::DateTime::parse_from_rfc3339(&format!("2026-12-25T{h:02}:{min:02}:00+08:00"))
+                .unwrap()
+        };
+        let copy = &meta["some-model"];
+        assert_eq!(active_promotion_factor(&copy.promotions, &cn(12, 30)), 1.0);
+        let item = model_json("some-model", Edition::Domestic, Some(copy));
+        assert_eq!(item["credits"], "x0.11");
+        assert_eq!(item["effective_credits"], "x0.11");
+        assert!(item.get("effective_source").is_none());
+        assert_eq!(item["promotion_label"], "夜间折扣");
+        assert_eq!(item["promotion_numeric"], false);
+        assert!(item["promotion_hint"].as_str().unwrap().contains("非高峰期积分5折"));
+        // 官方数值折扣按 schedule 生效（model_json 内部读真实时钟，这里直接测时段判定）
+        let glm = &meta["glm-5.2"];
+        assert_eq!(active_promotion_factor(&glm.promotions, &cn(23, 30)), 0.5);
+        assert_eq!(active_promotion_factor(&glm.promotions, &cn(12, 0)), 1.0);
+        assert_eq!(apply_credits_factor("x0.79", 0.5).as_deref(), Some("x0.40"));
     }
 
     /// 别名是精确匹配：大小写不同、没配、空目标都原样透传，避免把客户端模型名悄悄改掉。

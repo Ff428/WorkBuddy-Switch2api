@@ -1,6 +1,7 @@
 import { t } from "@/lib/i18n";
-import { cleanCreditErrorMessage } from "@/lib/credit-error";
-import { ArrowRight, Check, CircleCheck, Clock3, Coins, Copy, Ellipsis, Info, Loader2, PlaneTakeoff, RefreshCw, Sparkles, Star, Trash2 } from "lucide-react";
+import { creditFailureMessage } from "@/lib/credit-error";
+import { accountAccessNotice } from "@/lib/account-access";
+import { ArrowRight, Check, CircleCheck, Clock3, Coins, Copy, Ellipsis, Gauge, Info, Loader2, PlaneTakeoff, RefreshCw, Sparkles, Star, Trash2 } from "lucide-react";
 import { toast } from "sonner";
 import { useState } from "react";
 
@@ -22,7 +23,7 @@ import { accountIdentity, displayName } from "@/lib/account-display";
 import { avatarTone } from "@/lib/avatar-tone";
 import { copyToClipboard } from "@/lib/clipboard";
 import { demoModeEnabled } from "@/lib/demo-mode";
-import { accountGroupLabel, isInternational, type AccountMeta, type CreditExpiry, type CreditResource, type TravelStatus } from "@/lib/types";
+import { accountGroupLabel, isInternational, type AccountMeta, type CreditExpiry, type CreditResource, type RateLimitEntry, type TravelStatus } from "@/lib/types";
 
 function formatCredits(value: number): string {
   if (!Number.isFinite(value)) return "—";
@@ -198,6 +199,8 @@ interface Props {
   codebuddyCnIdeLoading?: boolean;
   onSwitchCodebuddyCnIde?: (a: AccountMeta) => void;
   featuresDisabled?: boolean;
+  /** 当前账号被上游限流的模型及恢复时间 */
+  rateLimits?: RateLimitEntry[];
   /** 紧凑模式：头部缩成一条、按钮图标化、无 footer */
   compact?: boolean;
 }
@@ -231,7 +234,25 @@ function ProductCurrentState({ product, compact = false }: { product: "workbuddy
   );
 }
 
-export function AccountCard({ account, onDelete, onCheckin, onRefresh, onShowInfo, onSwitch, onSetGroup, todayCheckedIn, todayCheckinActive, travelStatus, credit, creditLoading, creditUpdatedAt, creditPriority, workbuddyActive, codebuddyCliConfigured, codebuddyCliActive, codebuddyCliBusy, onSwitchCodebuddyCli, codebuddyCliLoading, codebuddyCnIdeAvailable, codebuddyCnIdeActive, codebuddyCnIdeBusy, codebuddyCnIdeLoading, onSwitchCodebuddyCnIde, featuresDisabled = true, compact = false }: Props) {
+/** 免费额度恢复倒计时文案。 */
+function formatRateLimitReset(resetAt: number): string {
+  const ms = resetAt - Date.now();
+  if (ms <= 0) return t("即将恢复免费");
+  const mins = Math.ceil(ms / 60000);
+  if (mins < 60) return t("{p0} 分钟后恢复免费", { p0: String(mins) });
+  const hours = Math.floor(mins / 60);
+  const rest = mins % 60;
+  return rest ? t("{p0} 小时 {p1} 分钟后恢复免费", { p0: String(hours), p1: String(rest) }) : t("{p0} 小时后恢复免费", { p0: String(hours) });
+}
+
+/** 恢复时刻的本地时分秒。 */
+function formatResetClock(resetAt: number): string {
+  const d = new Date(resetAt);
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+
+export function AccountCard({ account, onDelete, onCheckin, onRefresh, onShowInfo, onSwitch, onSetGroup, todayCheckedIn, todayCheckinActive, travelStatus, credit, creditLoading, creditUpdatedAt, creditPriority, workbuddyActive, codebuddyCliConfigured, codebuddyCliActive, codebuddyCliBusy, onSwitchCodebuddyCli, codebuddyCliLoading, codebuddyCnIdeAvailable, codebuddyCnIdeActive, codebuddyCnIdeBusy, codebuddyCnIdeLoading, onSwitchCodebuddyCnIde, featuresDisabled = true, rateLimits = [], compact = false }: Props) {
   const [resourcesOpen, setResourcesOpen] = useState(false);
   const [phoneCopied, setPhoneCopied] = useState(false);
 
@@ -255,6 +276,8 @@ export function AccountCard({ account, onDelete, onCheckin, onRefresh, onShowInf
   const name = displayName(account, { maskPhone: true });
   const workbuddyProduct = isInternational(account) ? t("WorkBuddy AI（国际版）") : t("WorkBuddy（国内版）");
   const expired = typeof account.expiresAt === "number" && account.expiresAt < Date.now();
+  const notice = accountAccessNotice(account);
+  const creditError = credit && !credit.ok ? creditFailureMessage(credit.error, account) : notice?.message;
   const avatarClass = avatarTone(name);
   const resources = creditResources(credit);
   const visibleResources = resources.slice(0, 2);
@@ -286,26 +309,15 @@ export function AccountCard({ account, onDelete, onCheckin, onRefresh, onShowInf
         <Badge variant="secondary" className={cn(chipClass, "text-muted-foreground")}>{t("签到活动未开放")}</Badge>
       )}
       {travelChip(travelStatus)}
-      {account.credentialsEncrypted ? (
+      {notice ? (
         <Tooltip>
           <TooltipTrigger asChild>
-            <Badge variant="secondary" className={cn(chipClass, "text-muted-foreground")}>{t("客户端密文 · 仅可切换")}</Badge>
-          </TooltipTrigger>
-          <TooltipContent side="top" className="max-w-80 whitespace-normal">
-            {t("该账号的凭据由 WorkBuddy 客户端加密存储；本工具不会也无法解密。它仍可原样写回用于切换，但查积分、签到、刷新和反代需要明文 token。若要恢复这些功能，请在本应用的账号管理页使用 OAuth 扫码添加重新授权；在官方客户端里重新登录仍可能只得到密文。")}
-          </TooltipContent>
-        </Tooltip>
-      ) : account.needsRelogin ? (
-        <Tooltip>
-          <TooltipTrigger asChild>
-            <Badge variant="warning" className={chipClass}>
-              {account.sessionRevoked ? t("会话已被上游吊销") : t("需重新登录")}
+            <Badge variant={notice.kind === "encrypted" ? "secondary" : "warning"} className={chipClass} tabIndex={0}>
+              {notice.label}
             </Badge>
           </TooltipTrigger>
-          <TooltipContent side="top" className="max-w-72">
-            {account.sessionRevoked
-              ? t("上游已明确吊销该会话的 refresh token（12153 revoked），不是本地自然过期。重新扫码登录即可恢复；重登后请使用最新版本。")
-              : account.needsReloginReason || t("登录态已失效，需要重新扫码登录。")}
+          <TooltipContent side="top" className="max-w-80 whitespace-normal">
+            {notice.message}
           </TooltipContent>
         </Tooltip>
       ) : expired && <Badge variant="warning" className={chipClass}>{t("Token 已过期")}</Badge>}
@@ -319,13 +331,30 @@ export function AccountCard({ account, onDelete, onCheckin, onRefresh, onShowInf
           <TooltipContent side="top">{t("建议优先使用")}</TooltipContent>
         </Tooltip>
       )}
+      {workbuddyActive && rateLimits.length > 0 && (
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <Badge variant="warning" className={cn(chipClass, "px-1", "bg-red-500/20 text-red-600 dark:text-red-400")} aria-label={t("模型免费额度已用完")}>
+              <Gauge className="size-3.5" />
+            </Badge>
+          </TooltipTrigger>
+          <TooltipContent side="top" className="max-w-72 space-y-1 whitespace-normal">
+            <div className="font-medium">{t("模型免费额度已用完，仍可使用（消耗积分）")}</div>
+            {rateLimits.map((entry) => (
+              <div key={entry.model} className="text-muted-foreground">
+                {entry.model} · {formatRateLimitReset(entry.resetAt)}（{formatResetClock(entry.resetAt)}）
+              </div>
+            ))}
+          </TooltipContent>
+        </Tooltip>
+      )}
     </>
   );
 
   return (
     <TooltipProvider>
       <article className={cn(
-        "flex min-w-0 flex-col overflow-hidden rounded-xl border bg-card shadow-xs transition-[border-color,box-shadow] hover:shadow-sm focus-within:ring-2 focus-within:ring-ring/25",
+        "@container/card flex min-w-0 flex-col overflow-hidden rounded-xl border bg-card shadow-xs focus-within:ring-2 focus-within:ring-ring/25",
         workbuddyActive ? "border-primary/45" : "hover:border-input",
       )}>
       <header className={cn("relative border-b", compact ? "px-4 py-3" : "px-5 py-4", workbuddyActive && "bg-primary/5")}>
@@ -352,11 +381,11 @@ export function AccountCard({ account, onDelete, onCheckin, onRefresh, onShowInf
                     <DropdownMenuSeparator />
                   </>
                 )}
-                <DropdownMenuItem disabled={featuresDisabled || !onRefresh} onSelect={() => onRefresh?.(account)}>
+                <DropdownMenuItem disabled={featuresDisabled || !onRefresh || !!notice} onSelect={() => onRefresh?.(account)}>
                   <RefreshCw />{t("刷新 Token")}
                 </DropdownMenuItem>
                 {checkinSupported && todayCheckedIn === false && (
-                  <DropdownMenuItem disabled={featuresDisabled || !onCheckin} onSelect={() => onCheckin?.(account)}>
+                  <DropdownMenuItem disabled={featuresDisabled || !onCheckin || account.credentialsEncrypted || account.sessionRevoked} onSelect={() => onCheckin?.(account)}>
                     <CircleCheck />{t("手动签到")}
                   </DropdownMenuItem>
                 )}
@@ -385,9 +414,9 @@ export function AccountCard({ account, onDelete, onCheckin, onRefresh, onShowInf
         </div>
 
         {compact ? (
-          <div className="grid min-w-0 grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-x-2.5 gap-y-2">
+          <div className="grid min-w-0 grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-x-2.5 gap-y-2 @max-[22rem]/card:gap-x-2">
             <span aria-hidden className={cn("flex size-8 items-center justify-center rounded-full text-sm font-semibold", avatarClass)}>{Array.from(name)[0]?.toUpperCase()}</span>
-            <div className="flex min-w-0 items-center gap-1.5">
+            <div className="flex min-w-0 items-center gap-1.5 @max-[22rem]/card:col-span-2 @max-[22rem]/card:pr-8">
               <h3 className="truncate text-[15px] font-semibold" title={name}>{name}</h3>
               {(account.phoneNote || account.phoneNumber) && (
                 <Tooltip>
@@ -409,8 +438,8 @@ export function AccountCard({ account, onDelete, onCheckin, onRefresh, onShowInf
                 </Tooltip>
               )}
             </div>
-            <div className="col-span-full row-start-2 flex flex-wrap items-center gap-1.5 empty:hidden">{statusChips}</div>
-            <div className="col-start-3 row-start-1 flex items-center gap-1.5 pr-8">
+            <div className="col-span-full row-start-2 flex flex-wrap items-center gap-1.5 empty:hidden @max-[22rem]/card:col-span-2">{statusChips}</div>
+            <div className="col-start-3 row-start-1 flex items-center gap-1.5 pr-8 @max-[22rem]/card:row-start-2 @max-[22rem]/card:pr-0">
               {workbuddyActive ? (
                 <Tooltip>
                   <TooltipTrigger asChild>
@@ -530,17 +559,17 @@ export function AccountCard({ account, onDelete, onCheckin, onRefresh, onShowInf
       <section className={cn("flex min-w-0 flex-1 flex-col", compact ? "px-3.5 pb-3 pt-3" : "px-5 pb-4 pt-4")}>
         {creditLoading ? (
           <div className="flex items-center gap-2 py-3 text-sm text-muted-foreground"><Loader2 className="size-4 animate-spin" />{t("积分查询中…")}</div>
-        ) : !credit ? (
+        ) : !credit && !notice ? (
           <div className="py-3 text-sm text-muted-foreground">{t("等待积分数据…")}</div>
-        ) : !credit.ok ? (
-          <div className="flex min-w-0 items-center gap-2 py-3 text-sm text-destructive" title={cleanCreditErrorMessage(credit.error)}>
+        ) : !credit?.ok || account.credentialsEncrypted ? (
+          <div className={cn("flex min-w-0 items-center gap-2 py-3 text-sm", notice?.kind === "encrypted" ? "text-muted-foreground" : "text-destructive")} title={creditError}>
             <Coins className="size-4 shrink-0" />
-            <span className="min-w-0 truncate">{cleanCreditErrorMessage(credit.error)}</span>
+            <span className="min-w-0 truncate">{creditError}</span>
           </div>
         ) : (
           <>
-            <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
-              <span className="flex min-w-0 items-center gap-2">
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+              <span className="flex min-w-0 items-center gap-2 @max-[22rem]/card:basis-full">
                 <Sparkles className="size-4 shrink-0 text-primary" aria-hidden />
                 <strong className={cn("font-display text-2xl leading-tight font-semibold tracking-tight wrap-anywhere", !compact && "text-[28px]")}>{credit.unlimited ? t("不限量") : formatCredits(credit.totalRemaining ?? 0)}</strong>
               </span>
@@ -551,7 +580,7 @@ export function AccountCard({ account, onDelete, onCheckin, onRefresh, onShowInf
               </div>
             </div>
 
-            <div className={cn("flex flex-wrap items-center justify-between gap-2 text-xs font-medium text-muted-foreground", compact ? "mt-3" : "mt-4")}>
+            <div className={cn("flex min-h-6 flex-wrap items-center justify-between gap-2 text-xs font-medium text-muted-foreground", compact ? "mt-3" : "mt-4")}>
               {t("近期到期")}
               {resources.length > 2 && (
                 <button type="button" className="inline-flex items-center gap-1 rounded-sm py-1 text-primary transition-colors hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/60" onClick={() => setResourcesOpen(true)}>

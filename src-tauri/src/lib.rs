@@ -1,5 +1,11 @@
 // Learn more about Tauri commands at https://tauri.app/develop/calling-rust/
+#[cfg(desktop)]
+mod agent_import;
 mod commands;
+mod companion_star;
+#[cfg(desktop)]
+mod desktop_pet;
+mod diagnostics;
 #[cfg(desktop)]
 mod tray;
 mod webview_guard;
@@ -14,9 +20,14 @@ pub(crate) fn is_screenshot_demo() -> bool {
 }
 
 /// 后台循环：自动签到启动即核验、每 30 分钟补签；自动轮换每 30 秒检查；每天一次保活。
+/// 另每 4 分钟检查一次临期优先当前在用账号的余量，低余量时自动重扫。
 fn spawn_background_loops() {
     // OpenAI 兼容反代：proxy.json 里 enabled=true 时才监听（默认关闭）。
     wb_switch_core::modules::proxy::spawn_from_config();
+
+    tauri::async_runtime::spawn(async move {
+        wb_switch_core::modules::expiry_priority::run_auto_rescan_loop().await;
+    });
 
     tauri::async_runtime::spawn(async move {
         if let Err(error) = modules::config::compact_checkin_logs() {
@@ -168,6 +179,13 @@ pub fn run() {
             commands::get_editions,
             commands::export_accounts,
             commands::export_accounts_to_path,
+            commands::save_companion_report,
+            companion_star::check_companion_star,
+            diagnostics::get_environment_diagnostics,
+            #[cfg(desktop)]
+            desktop_pet::sync_desktop_pet,
+            #[cfg(desktop)]
+            desktop_pet::desktop_pet_action,
             commands::preview_import_accounts,
             commands::import_accounts,
             commands::switch_account,
@@ -209,6 +227,11 @@ pub fn run() {
             commands::get_proxy_usage,
             commands::reset_proxy_usage,
             commands::get_proxy_models,
+            #[cfg(desktop)]
+            agent_import::import_agent_model,
+            commands::scan_proxy_expiry_priority,
+            commands::get_proxy_expiry_priority_preview,
+            commands::get_proxy_expiry_priority_snapshot,
             commands::transfer_scan,
             commands::transfer_export,
             commands::transfer_preview,

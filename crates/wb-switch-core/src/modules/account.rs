@@ -16,15 +16,24 @@ static ACCOUNTS_LOCK: Mutex<()> = Mutex::new(());
 const NOTE_MAX_CHARS: usize = 32;
 const PHONE_NOTE_MAX_CHARS: usize = 32;
 
-fn load_accounts_from_path(path: &Path) -> Vec<Value> {
-    if let Ok(text) = std::fs::read_to_string(path) {
-        if let Ok(Value::Array(accounts)) = serde_json::from_str::<Value>(&text) {
-            // 手工编辑过的账号库可能混入非对象元素；放行会让后续所有
-            // `acc["field"]` 取值直接 panic，整条保活/签到循环跟着挂掉。
-            return accounts.into_iter().filter(Value::is_object).collect();
-        }
+fn read_account_rows(path: &Path) -> Result<Vec<Value>, String> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(format!("读取账号库失败：{error}")),
+    };
+    match serde_json::from_str::<Value>(&text) {
+        Ok(Value::Array(accounts)) => Ok(accounts),
+        Ok(_) => Err("账号库应为 JSON 数组".to_string()),
+        Err(error) => Err(format!("账号库 JSON 解析失败：{error}")),
     }
-    vec![]
+}
+
+// 展示可跳过非对象条目，但不能把过滤后的列表用于事务写回。
+fn load_accounts_from_path(path: &Path) -> Vec<Value> {
+    let mut accounts = read_account_rows(path).unwrap_or_default();
+    accounts.retain(Value::is_object);
+    accounts
 }
 
 fn save_accounts_to_path(path: &Path, accounts: &[Value]) -> std::io::Result<()> {
@@ -37,7 +46,10 @@ fn save_accounts_to_path(path: &Path, accounts: &[Value]) -> std::io::Result<()>
 
 fn update_accounts_at_path<T>(path: &Path, update: impl FnOnce(&mut Vec<Value>) -> Result<T, String>) -> Result<T, String> {
     let _guard = ACCOUNTS_LOCK.lock().unwrap_or_else(|error| error.into_inner());
-    let mut accounts = load_accounts_from_path(path);
+    let mut accounts = read_account_rows(path)?;
+    if let Some(index) = accounts.iter().position(|row| !row.is_object()) {
+        return Err(format!("账号库第 {} 项不是账号对象，已取消更新", index + 1));
+    }
     let result = update(&mut accounts)?;
     save_accounts_to_path(path, &accounts).map_err(|error| error.to_string())?;
     Ok(result)
@@ -49,29 +61,80 @@ pub fn update_accounts<T>(update: impl FnOnce(&mut Vec<Value>) -> Result<T, Stri
 }
 
 fn find_account_in(accounts: &[Value], account_id: &str) -> Option<Value> {
-    accounts
-        .iter()
-        .find(|account| {
-            account.get("id").and_then(Value::as_str) == Some(account_id)
-                || account.get("uid").and_then(Value::as_str) == Some(account_id)
-        })
-        .cloned()
+    if account_id.trim().is_empty() {
+        return None;
+    }
+    // 本地 id 是卡片操作的主键。旧版 uid 只在唯一命中时回退，不能跨版本猜账号。
+    for key in ["id", "uid"] {
+        let mut matches = accounts.iter().filter(|row| {
+            row.get(key).and_then(Value::as_str) == Some(account_id)
+        });
+        if let Some(found) = matches.next() {
+            return matches.next().is_none().then(|| found.clone());
+        }
+    }
+    None
+}
+
+// 修改或删除必须使用唯一的本地 id，不按 uid 回退。
+fn local_account_index(accounts: &[Value], id: &str) -> Result<usize, String> {
+    if id.trim().is_empty() {
+        return Err("缺少账号 ID".to_string());
+    }
+    let mut found = accounts.iter().enumerate().filter(|(_, account)| {
+        account.get("id").and_then(Value::as_str) == Some(id)
+    });
+    let (index, _) = found.next().ok_or("账号不存在")?;
+    if found.next().is_some() {
+        return Err("账号 ID 重复，已取消操作，请核对账号库".to_string());
+    }
+    Ok(index)
 }
 
 fn delete_account_from_path(path: &Path, account_id: &str) -> Result<(), String> {
     update_accounts_at_path(path, |accounts| {
-        let before = accounts.len();
-        accounts.retain(|account| account.get("id").and_then(Value::as_str) != Some(account_id));
-        if accounts.len() == before {
-            return Err("账号不存在".to_string());
-        }
+        let index = local_account_index(accounts, account_id)?;
+        accounts.remove(index);
         Ok(())
     })
+}
+
+fn set_group_in(accounts: &mut [Value], id: &str, group: &str) -> Result<Value, String> {
+    let group = group.trim();
+    if !matches!(group, "" | "desktop" | "proxy") {
+        return Err("未知账号分组".to_string());
+    }
+    let index = local_account_index(accounts, id)?;
+    let target = accounts[index].as_object_mut().ok_or("账号记录无效")?;
+    if group.is_empty() {
+        target.remove("group");
+    } else {
+        target.insert("group".to_string(), json!(group));
+    }
+    Ok(json!({"ok": true, "id": id, "group": group}))
+}
+
+pub fn set_account_group(id: &str, group: &str) -> Result<Value, String> {
+    update_accounts(|accounts| set_group_in(accounts, id, group))
 }
 
 /// 读取账号库；文件缺失或损坏返回空列表。
 pub fn load_accounts() -> Vec<Value> {
     load_accounts_from_path(&accounts_file())
+}
+
+/// 仅供界面展示。首次使用没有账号库时返回空列表，读取或解析失败必须通知界面。
+pub fn load_account_metas() -> Result<Vec<Value>, String> {
+    account_metas_from_path(&accounts_file())
+}
+
+fn account_metas_from_path(path: &Path) -> Result<Vec<Value>, String> {
+    let rows = read_account_rows(path)?;
+    let metas: Vec<_> = rows.iter().filter(|row| row.is_object()).map(account_meta).collect();
+    if !rows.is_empty() && metas.is_empty() {
+        return Err("账号库中没有有效的账号对象".to_string());
+    }
+    Ok(metas)
 }
 
 /// 写回账号库（原子写），保持原 JSON 数组结构。
@@ -195,6 +258,15 @@ fn num_or_null(v: Option<&Value>) -> Value {
     }
 }
 
+/// API 的刷新凭据被拒绝，但已绑定的桌面快照仍可用于切换。
+pub(crate) const API_INVALID_GRANT: &str = "api_invalid_grant";
+
+pub(crate) fn refresh_blocked(acc: &Value) -> bool {
+    acc["needs_relogin"] == true
+        || acc["session_revoked"] == true
+        || acc["refresh_failure"] == API_INVALID_GRANT
+}
+
 /// 账号的展示元数据（不泄露 token）。对照 server.py `account_meta`。
 ///
 /// ⚠️ 所有字段都必须经过 `str_or_null` / `num_or_null` 收敛，**不要**直接
@@ -224,6 +296,7 @@ pub fn account_meta(acc: &Value) -> Value {
         // 上游已明确吊销会话（12153 `refresh token revoked` / externalRevocation）——
         // 与「本地自然过期」区分开，前端据此给出不同的徽标与处理建议。
         "sessionRevoked": acc.get("session_revoked").and_then(|v| v.as_bool()) == Some(true),
+        "apiRefreshRejected": acc["refresh_failure"] == API_INVALID_GRANT,
         // 凭据为加密信封（只能切换客户端）。前端据此显示中性徽标，
         // 不与「需重新登录」混用 —— 前者是能力边界，后者才是故障。
         "credentialsEncrypted": (is_envelope(acc, "access_token") || is_envelope(acc, "refresh_token"))
@@ -349,6 +422,10 @@ pub fn upsert_collected_account(accounts: &mut Vec<Value>, mut collected: Value)
         if let Some(created_at) = existing.get("createdAt").cloned() {
             collected["createdAt"] = created_at;
         }
+        // 去重时，拒绝记录可能与用于补齐明文的那一行不同。
+        for &index in &matching_indexes {
+            retain_refresh_refusal(&mut collected, &accounts[index]);
+        }
         retain_bound_desktop_credentials(&mut collected, existing);
         // 命中身份后补齐 id：老库里缺 id 的记录在这一步被收敛，
         // 之后每轮刷新都按 id 命中，不再新增副本。
@@ -384,14 +461,28 @@ pub(crate) fn retain_plaintext_credentials(account: &mut Value, saved: &Value) {
                 account[expiry] = saved.get(expiry).cloned().unwrap_or(Value::Null);
                 if token == "access_token" {
                     account["refreshedAt"] = saved.get("refreshedAt").cloned().unwrap_or(Value::Null);
-                } else if saved.get("needs_relogin").and_then(Value::as_bool) == Some(true) {
-                    account["needs_relogin"] = json!(true);
-                    account["needs_relogin_reason"] = saved.get("needs_relogin_reason").cloned().unwrap_or(Value::Null);
                 }
             }
         }
     }
+    retain_refresh_refusal(account, saved);
     sync_credentials_encrypted(account);
+}
+
+// 只在已匹配的记录之间保留同一代 RT 的拒绝。明确吊销优先于普通拒绝。
+fn retain_refresh_refusal(account: &mut Value, saved: &Value) {
+    if !refresh_blocked(saved)
+        || (refresh_blocked(account) && saved["session_revoked"] != true)
+        || secret_value(saved, "refresh_token").is_none()
+        || secret_value(account, "refresh_token") != secret_value(saved, "refresh_token")
+    {
+        return;
+    }
+    for key in ["needs_relogin", "needs_relogin_reason", "session_revoked", "refresh_failure"] {
+        if let Some(value) = saved.get(key) {
+            account[key] = value.clone();
+        }
+    }
 }
 
 /// 此标记表示只有密文、无法直接查询或刷新，不把仍有明文 RT 的记录标成“仅可切换”。
@@ -416,6 +507,75 @@ pub fn save_collected_account(collected: Value) -> std::io::Result<Value> {
 pub fn upsert_account(updated: &Value) -> std::io::Result<()> {
     update_accounts(|accounts| { upsert_account_in(accounts, updated); Ok(()) })
         .map_err(std::io::Error::other)
+}
+
+/// 后台操作完成时，在同一次账号库事务中核对原记录并只修改相关字段。
+/// 账号已删除、重新授权或被明确拒绝时，旧请求不得恢复旧凭据。
+pub(crate) fn update_current_account(
+    before: &Value,
+    update: impl FnOnce(&mut Value),
+) -> Result<(), String> {
+    update_accounts(|accounts| {
+        let current = current_account_mut(accounts, before)?;
+        update(current);
+        Ok(())
+    })
+    .map_err(|_| "账号已变更或账号库写入失败，请重新加载账号列表并检查存储权限。".to_string())
+}
+
+/// 旧版无 ID 的记录只允许按同版本唯一 UID 定位。有 ID 时不能回退到另一个同 UID 账号。
+pub(crate) fn refresh_row_index(accounts: &[Value], before: &Value) -> Result<usize, String> {
+    use crate::modules::edition::edition_of;
+    let id = get_str(before, "id");
+    let uid = get_str(before, "uid");
+    if id.is_none() && uid.is_none() {
+        return Err("缺少账号身份".to_string());
+    }
+    let mut matches = accounts.iter().enumerate().filter(|(_, row)| {
+        edition_of(row) == edition_of(before) && get_str(row, "uid") == uid
+            && (id.is_none() || get_str(row, "id") == id)
+    });
+    let (index, _) = matches.next().ok_or("账号不存在或账号库读取失败，请重新加载账号列表。")?;
+    if matches.next().is_some() {
+        return Err("账号记录重复，请核对账号库。".to_string());
+    }
+    Ok(index)
+}
+
+pub(crate) fn same_api_credentials(a: &Value, b: &Value) -> bool {
+    ["access_token", "refresh_token"].iter().all(|key| secret_value(a, key) == secret_value(b, key))
+}
+
+fn current_account_mut<'a>(accounts: &'a mut [Value], before: &Value) -> Result<&'a mut Value, String> {
+    let index = refresh_row_index(accounts, before)?;
+    let row = &mut accounts[index];
+    if refresh_blocked(row) || !same_api_credentials(row, before) {
+        return Err("账号状态已变化".to_string());
+    }
+    Ok(row)
+}
+
+pub(crate) fn save_refresh(before: &Value, after: &Value) -> Result<(), String> {
+    update_current_account(before, |current| apply_refresh(current, after))
+}
+
+fn apply_refresh(current: &mut Value, after: &Value) {
+    let row = current.as_object_mut().expect("account transaction validates rows");
+    for key in [
+        "access_token", "refresh_token", "expiresAt", "refreshExpiresAt", "refreshedAt",
+        "needs_relogin", "needs_relogin_reason", "session_revoked", "refresh_failure",
+    ] {
+        if let Some(value) = after.get(key) {
+            row.insert(key.to_string(), value.clone());
+        } else {
+            row.remove(key);
+        }
+    }
+    if current.get("desktop_credentials").is_some_and(|s| !desktop_snapshot_matches(current, s)) {
+        current.as_object_mut().unwrap().remove("desktop_credentials");
+    }
+    ensure_account_id(current);
+    sync_credentials_encrypted(current);
 }
 
 /// Save an opaque desktop snapshot without replacing the independently authorized API pair.
@@ -533,15 +693,27 @@ pub(crate) fn upsert_account_in(accounts: &mut Vec<Value>, updated: &Value) {
 
     match id_index.or(uid_index) {
         Some(index) => {
+            // 后台旧请求晚于重新授权落盘时，不能用上一代的拒绝覆盖新 RT；
+            // 反过来，旧副本也不能冲掉新 RT 的拒绝。重新授权走 upsert_collected_account。
+            let saved = &accounts[index];
+            if (refresh_blocked(updated) || refresh_blocked(saved))
+                && secret_value(updated, "refresh_token") != secret_value(saved, "refresh_token")
+            {
+                return;
+            }
             let mut next = updated.clone();
-            retain_plaintext_credentials(&mut next, &accounts[index]);
+            retain_plaintext_credentials(&mut next, saved);
+            if get_str(&next, "uid").is_none() || get_str(saved, "uid").is_none() {
+                retain_refresh_refusal(&mut next, saved);
+            }
             retain_bound_desktop_credentials(&mut next, &accounts[index]);
-            // 后台刷新拿的是账号库的旧副本：它带的展示字段可能早于用户刚改的备注，
-            // 因此始终以库内现有值为准，缺失时才保留 updated 自己的值。
+            // 后台请求持有旧副本。保留本地最新编辑、分组清空操作和切换时间。
             if let Some(obj) = next.as_object_mut() {
-                for key in ["phoneNote", "note", "displayField"] {
+                for key in ["phoneNote", "note", "displayField", "group", "lastSwitchedAt"] {
                     if let Some(v) = accounts[index].get(key) {
                         obj.insert(key.to_string(), v.clone());
+                    } else {
+                        obj.remove(key);
                     }
                 }
             }
@@ -1025,6 +1197,76 @@ mod tests {
     }
 
     #[test]
+    fn lookup_prefers_local_ids_and_rejects_ambiguous_legacy_uids() {
+        let rows = vec![
+            json!({"id":"first", "uid":"target", "edition":"international"}),
+            json!({"id":"target", "uid":"shared", "edition":"domestic"}),
+            json!({"id":"other", "uid":"shared", "edition":"international"}),
+        ];
+        assert_eq!(find_account_in(&rows, "target").unwrap()["id"], "target");
+        assert!(find_account_in(&rows, "shared").is_none());
+        assert_eq!(find_account_in(&rows[..1], "target").unwrap()["id"], "first");
+        assert!(find_account_in(&[json!({"uid":""})], "").is_none());
+    }
+
+    #[test]
+    fn background_saves_preserve_edited_or_cleared_group_and_switch_time() {
+        let stale = json!({"id":"a", "uid":"u", "group":"desktop", "lastSwitchedAt":10});
+        let mut rows = vec![json!({"id":"a", "uid":"u", "group":"proxy", "lastSwitchedAt":20})];
+        upsert_account_in(&mut rows, &stale);
+        assert_eq!(rows[0]["group"], "proxy");
+        assert_eq!(rows[0]["lastSwitchedAt"], 20);
+        rows[0].as_object_mut().unwrap().remove("group");
+        upsert_account_in(&mut rows, &stale);
+        assert!(rows[0].get("group").is_none());
+    }
+
+    #[test]
+    fn group_changes_require_a_unique_local_id_and_known_group() {
+        let mut rows = vec![json!({"id":"first", "uid":"target"}), json!({"id":"target", "uid":"u"})];
+        for group in ["desktop", "proxy", ""] {
+            let result = set_group_in(&mut rows, "target", group).unwrap();
+            assert_eq!(result, json!({"ok":true, "id":"target", "group":group}));
+            assert_eq!(get_str(&rows[1], "group").as_deref(), (!group.is_empty()).then_some(group));
+            assert!(rows[0].get("group").is_none());
+        }
+        assert!(set_group_in(&mut rows, "target", "unknown").is_err());
+        assert!(set_group_in(&mut rows, "u", "desktop").is_err());
+        rows.push(json!({"id":"target", "uid":"other"}));
+        let original = rows.clone();
+        assert!(set_group_in(&mut rows, "target", "proxy").is_err());
+        assert!(update_account_display_in(&mut rows, "target", &json!({"note":"a"})).is_err());
+        let path = std::env::temp_dir().join(format!("wb-duplicate-{}.json", uuid::Uuid::new_v4()));
+        save_accounts_to_path(&path, &rows).unwrap();
+        assert!(delete_account_from_path(&path, "target").is_err());
+        assert_eq!(load_accounts_from_path(&path), original);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn display_read_distinguishes_missing_or_empty_store_from_failure() {
+        let root = std::env::temp_dir().join(format!("wb-display-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        let path = root.join("accounts.json");
+        assert!(account_metas_from_path(&path).unwrap().is_empty());
+        assert!(!path.exists());
+        assert!(account_metas_from_path(&root).is_err());
+        std::fs::write(&path, "[]").unwrap();
+        assert!(account_metas_from_path(&path).unwrap().is_empty());
+        for invalid in ["[", "{}", "[null]"] {
+            std::fs::write(&path, invalid).unwrap();
+            assert!(account_metas_from_path(&path).is_err());
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), invalid);
+        }
+        std::fs::write(&path, r#"[null,{"id":"demo","access_token":"fixture"}]"#).unwrap();
+        let metas = account_metas_from_path(&path).unwrap();
+        assert_eq!(metas.len(), 1);
+        assert_eq!(metas[0]["id"], "demo");
+        assert!(metas[0].get("access_token").is_none());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn malformed_non_object_accounts_are_dropped_on_load() {
         let root =
             std::env::temp_dir().join(format!("wb-accounts-shape-{}", uuid::Uuid::new_v4()));
@@ -1035,6 +1277,54 @@ mod tests {
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0]["id"], "ok");
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    fn assert_update_rejects_store(original: &[u8]) {
+        let path = std::env::temp_dir().join(format!("wb-accounts-invalid-{}.json", uuid::Uuid::new_v4()));
+        std::fs::write(&path, original).unwrap();
+        let mut called = false;
+        let result = update_accounts_at_path(&path, |_| {
+            called = true;
+            Ok(())
+        });
+        let after = std::fs::read(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(after, original, "更新失败时必须保留账号库原始字节");
+        assert!(result.is_err());
+        assert!(!called, "不能将不完整的账号库交给更新闭包");
+    }
+
+    #[test]
+    fn update_rejects_truncated_json() {
+        assert_update_rejects_store(br#"[{"id":"recoverable"}"#);
+    }
+
+    #[test]
+    fn update_rejects_non_array_store() {
+        assert_update_rejects_store(br#"{"id":"recoverable"}"#);
+    }
+
+    #[test]
+    fn update_rejects_invalid_utf8_read_error() {
+        assert_update_rejects_store(b"[\xff]");
+    }
+
+    #[test]
+    fn update_rejects_non_object_rows_without_dropping_them() {
+        assert_update_rejects_store(br#"[{"id":"ok"},null,{"id":"also-ok"}]"#);
+    }
+
+    #[test]
+    fn update_creates_missing_store() {
+        let root = std::env::temp_dir().join(format!("wb-accounts-new-{}", uuid::Uuid::new_v4()));
+        let path = root.join("accounts.json");
+        update_accounts_at_path(&path, |accounts| {
+            accounts.push(json!({"id":"first"}));
+            Ok(())
+        }).unwrap();
+        let saved = load_accounts_from_path(&path);
+        std::fs::remove_dir_all(root).unwrap();
+        assert_eq!(saved, vec![json!({"id":"first"})]);
     }
 
     #[test]
@@ -1159,6 +1449,7 @@ mod tests {
         let mut accounts = vec![json!({
             "id":"a","uid":"u","access_token":"old-a","refresh_token":"revoked-r",
             "needs_relogin":true,"needs_relogin_reason":"刷新失败(code=12153)",
+            "session_revoked":true,"refresh_failure":"revoked",
         })];
         let saved = upsert_collected_account(&mut accounts, json!({
             "uid":"u","access_token":{"$wbEncrypted":1},"refresh_token":{"$wbEncrypted":1},
@@ -1166,6 +1457,123 @@ mod tests {
         assert_eq!(saved["refresh_token"], "revoked-r");
         assert_eq!(saved["needs_relogin"], true);
         assert_eq!(saved["needs_relogin_reason"], "刷新失败(code=12153)");
+        assert_eq!(account_meta(&saved)["sessionRevoked"], true);
+        assert_eq!(saved["refresh_failure"], "revoked");
+    }
+
+    #[test]
+    fn only_a_different_refresh_token_clears_a_known_refusal_on_collection() {
+        for failure in ["revoked", "api_invalid_grant"] {
+            let mut accounts = vec![json!({
+                "id":"a", "uid":"u", "access_token":"old-a", "refresh_token":"old-r",
+                "needs_relogin":failure == "revoked", "session_revoked":failure == "revoked",
+                "refresh_failure":failure,
+            })];
+            let incoming = json!({"uid":"u", "access_token":"a", "refresh_token":"old-r"});
+            let same = upsert_collected_account(&mut accounts, incoming.clone());
+            assert_eq!(same["refresh_failure"], failure);
+            assert_eq!(account_meta(&same)["apiRefreshRejected"], failure == "api_invalid_grant");
+            upsert_account_in(&mut accounts, &incoming);
+            assert_eq!(accounts[0]["refresh_failure"], failure);
+
+            let new = upsert_collected_account(&mut accounts, json!({
+                "uid":"u", "access_token":"new-a", "refresh_token":"new-r",
+            }));
+            assert!(new.get("refresh_failure").is_none());
+            for key in ["sessionRevoked", "needsRelogin", "apiRefreshRejected"] {
+                assert_eq!(account_meta(&new)[key], false);
+            }
+        }
+    }
+
+    #[test]
+    fn background_refresh_rechecks_identity_and_both_credentials_inside_transaction() {
+        let old = json!({"id":"local", "uid":"same", "access_token":"a", "refresh_token":"r"});
+        for change in [
+            json!({"id":"replacement"}), json!({"uid":"other"}), json!({"edition":"international"}),
+            json!({"access_token":"new"}), json!({"refresh_token":"new"}),
+            json!({"session_revoked":true}), json!({"refresh_failure":API_INVALID_GRANT}),
+        ] {
+            let mut current = old.clone();
+            current.as_object_mut().unwrap().extend(change.as_object().unwrap().clone());
+            assert!(current_account_mut(&mut [current], &old).is_err());
+        }
+        assert!(current_account_mut(&mut [], &old).is_err());
+        assert!(current_account_mut(&mut [old.clone(), old.clone()], &old).is_err());
+    }
+
+    #[test]
+    fn refresh_updates_only_auth_fields_and_invalidates_a_superseded_snapshot() {
+        let old = json!({"id":"local", "uid":"u", "access_token":"a", "refresh_token":"r"});
+        let mut current = old.clone();
+        current["note"] = json!("edited");
+        current["enterpriseId"] = json!("company");
+        current["desktop_credentials"] = json!({
+            "uid":"u", "edition":"domestic", "access_token":"desktop",
+            "api_access_token":"a", "api_refresh_token":"r",
+        });
+        let mut rows = vec![current];
+        let mut next = old.clone();
+        next["refresh_failure"] = json!(API_INVALID_GRANT);
+        let row = current_account_mut(&mut rows, &old).unwrap();
+        apply_refresh(row, &next);
+        assert!(desktop_credentials_for_switch(row).is_some());
+        assert!(refresh_blocked(row));
+        next["access_token"] = json!("rotated");
+        next.as_object_mut().unwrap().remove("refresh_failure");
+        apply_refresh(row, &next);
+        assert!(row.get("desktop_credentials").is_none());
+        assert_eq!(row["note"], "edited");
+        assert_eq!(row["enterpriseId"], "company");
+    }
+
+    #[test]
+    fn stale_background_refusal_cannot_replace_new_authorization() {
+        let updated = json!({
+            "id":"local", "uid":"u", "access_token":"new-a", "refresh_token":"new-r",
+        });
+        let rejected = json!({
+            "id":"local", "uid":"u", "access_token":"old-a", "refresh_token":"old-r",
+            "refresh_failure":"api_invalid_grant",
+        });
+        let mut rows = vec![updated.clone()];
+        upsert_account_in(&mut rows, &rejected);
+        assert_eq!(rows[0], updated);
+        let mut rows = vec![rejected.clone()];
+        upsert_account_in(&mut rows, &updated);
+        assert_eq!(rows[0], rejected);
+    }
+
+    #[test]
+    fn recollection_does_not_lose_refusal_on_an_opaque_or_duplicate_record() {
+        for token in [json!({"$wbEncrypted":1,"envelope":"test"}), json!("rt")] {
+            let mut rows = vec![
+                json!({"id":"a", "uid":"u", "refresh_token":token, "session_revoked":true}),
+                json!({"id":"b", "uid":"u", "refresh_token":token, "refreshedAt":42}),
+            ];
+            let saved = upsert_collected_account(&mut rows, json!({"uid":"u", "refresh_token":token}));
+            assert_eq!(rows.len(), 1);
+            assert_eq!(saved["session_revoked"], true);
+            assert!(refresh_blocked(&rows[0]));
+        }
+    }
+
+    #[test]
+    fn known_revocation_survives_a_weaker_verdict_and_uidless_background_save() {
+        for uid in [json!("u"), Value::Null] {
+            let mut rows = vec![json!({
+                "id":"local", "uid":uid, "refresh_token":"same-r", "session_revoked":true,
+                "needs_relogin":true, "needs_relogin_reason":"revoked", "refresh_failure":"revoked",
+            })];
+            for failure in [json!("api_invalid_grant"), Value::Null] {
+                let stale = json!({
+                    "id":"local", "uid":uid, "refresh_token":"same-r", "refresh_failure":failure,
+                });
+                upsert_account_in(&mut rows, &stale);
+                assert_eq!(rows[0]["session_revoked"], true);
+                assert_eq!(rows[0]["refresh_failure"], "revoked");
+            }
+        }
     }
 
     #[test]
@@ -1576,10 +1984,10 @@ pub fn update_account_display_in(
     account_id: &str,
     patch: &Value,
 ) -> Result<Value, String> {
-    let index = accounts
-        .iter()
-        .position(|a| get_str(a, "id").as_deref() == Some(account_id))
-        .ok_or_else(|| "账号不存在".to_string())?;
+    let index = local_account_index(accounts, account_id)?;
+    if !patch.is_object() {
+        return Err("账号展示字段格式无效".to_string());
+    }
 
     let note_update = match patch.get("note") {
         None => None,

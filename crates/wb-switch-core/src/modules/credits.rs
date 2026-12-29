@@ -8,7 +8,7 @@ use chrono::{Local, NaiveDate, NaiveDateTime, TimeZone};
 use serde_json::{json, Value};
 use std::collections::HashSet;
 
-use crate::modules::account::{account_display_name, build_auth_headers, get_str, is_envelope};
+use crate::modules::account::{account_display_name, build_auth_headers, get_str, is_envelope, refresh_blocked};
 use crate::modules::config::{http_request, load_checkin_config, now_ms, WORKBUDDY_API_ENDPOINT};
 use crate::modules::credit_usage;
 use crate::modules::refresh::{ensure_fresh_token, refresh_account_token, restore_stored_credentials};
@@ -295,7 +295,8 @@ fn response_error(response: &Value) -> String {
     }
     // 上游没给可读信息：要么是网关的 HTML 错误页，要么压根没有 message。
     match code {
-        401 | 403 => format!("账号凭据无效或已过期，请重新登录（HTTP {code}）"),
+        401 => "积分查询未通过认证（HTTP 401），请稍后重试。".to_string(),
+        403 => "积分查询被拒绝（HTTP 403），请核对账号权限。".to_string(),
         _ => format!("积分查询失败（code={code}）"),
     }
 }
@@ -329,12 +330,20 @@ fn is_success(response: &Value) -> bool {
     }
 }
 
+// 网关 HTML 401 缺少业务层凭据判定；明确的策略拒绝和禁止重试标记也必须优先。
+fn stops_retry(response: &Value) -> bool {
+    super::proxy::upstream_stops_retry(response)
+        || ((response_code(response) == Some(401) || response["http_status"] == 401)
+            && ["message", "msg"].iter().any(|key| {
+                response.get(key).and_then(Value::as_str).is_some_and(looks_like_gateway_html)
+            }))
+}
+
 fn is_unauthorized(response: &Value) -> bool {
-    let code = response_code(response).unwrap_or(-1);
-    // 网关 WAF 10085 是客户端指纹拦截，不是 token 过期；刷新无效。
-    if code == 10085 {
+    if stops_retry(response) {
         return false;
     }
+    let code = response_code(response).unwrap_or(-1);
     if code == 401 || code == 403 {
         return true;
     }
@@ -353,10 +362,23 @@ fn is_unauthorized(response: &Value) -> bool {
 
 fn is_transport_error(response: &Value) -> bool {
     response_code(response) == Some(-1)
+        && response.get("http_status").is_none()
+        && !stops_retry(response)
         && response
             .get("message")
             .and_then(Value::as_str)
             .is_some_and(|message| !message.trim().is_empty())
+}
+
+fn can_refresh(account: &Value) -> bool {
+    !refresh_blocked(account) && get_str(account, "refresh_token").is_some()
+}
+
+// 仅当实际换到可用的新访问凭据时才重发，跳过刷新或遭拒后不重复同一个请求。
+fn can_retry_with(before: &Value, after: &Value) -> bool {
+    !refresh_blocked(after)
+        && get_str(after, "access_token").is_some()
+        && get_str(after, "access_token") != get_str(before, "access_token")
 }
 
 /// 发起需要账号身份的 JSON POST 请求。
@@ -366,19 +388,14 @@ fn is_transport_error(response: &Value) -> bool {
 /// 不会把认证字段拼进返回值。
 pub async fn authenticated_post(account: &Value, url: &str, body: Value) -> Value {
     let config = load_checkin_config();
-    let mut working_account = ensure_fresh_token(account.clone(), &config).await;
+    let working_account = ensure_fresh_token(account.clone(), &config).await;
     let mut response = post_with_account(&working_account, url, body.clone()).await;
 
-    if is_unauthorized(&response)
-        && working_account.get("needs_relogin").and_then(Value::as_bool) != Some(true)
-        && !working_account
-            .get("refresh_token")
-            .and_then(|value| value.as_str())
-            .unwrap_or("")
-            .is_empty()
-    {
-        working_account = refresh_account_token(working_account).await;
-        response = post_with_account(&working_account, url, body).await;
+    if is_unauthorized(&response) && can_refresh(&working_account) {
+        let refreshed = refresh_account_token(working_account.clone()).await;
+        if can_retry_with(&working_account, &refreshed) {
+            response = post_with_account(&refreshed, url, body).await;
+        }
     }
 
     response
@@ -489,6 +506,10 @@ struct NewResourceResponses {
     refresh_attempted: bool,
 }
 
+fn first_refusal(responses: [&Value; 3]) -> Option<&Value> {
+    responses.into_iter().find(|response| stops_retry(response))
+}
+
 async fn retry_new_response_if_unauthorized(
     account: &Value,
     response: Value,
@@ -524,7 +545,10 @@ async fn fetch_new_resource_responses(account: &Value) -> NewResourceResponses {
         post_with_account(&working_account, &free_url, free_body.clone()),
     );
 
-    if !(is_unauthorized(&summary) || is_unauthorized(&paid) || is_unauthorized(&free)) {
+    if !can_refresh(&working_account)
+        || first_refusal([&summary, &paid, &free]).is_some()
+        || !(is_unauthorized(&summary) || is_unauthorized(&paid) || is_unauthorized(&free))
+    {
         return NewResourceResponses {
             account: working_account,
             summary,
@@ -533,21 +557,12 @@ async fn fetch_new_resource_responses(account: &Value) -> NewResourceResponses {
             refresh_attempted: false,
         };
     }
-
-    let can_refresh = working_account
-        .get("refresh_token")
-        .and_then(Value::as_str)
-        .is_some_and(|token| !token.trim().is_empty());
-    if !can_refresh || working_account.get("needs_relogin").and_then(Value::as_bool) == Some(true) {
+    let refreshed = refresh_account_token(working_account.clone()).await;
+    if !can_retry_with(&working_account, &refreshed) {
         return NewResourceResponses {
-            account: working_account,
-            summary,
-            paid,
-            free,
-            refresh_attempted: false,
+            account: refreshed, summary, paid, free, refresh_attempted: true,
         };
     }
-    let refreshed = refresh_account_token(working_account).await;
     let (summary, paid, free) = tokio::join!(
         retry_new_response_if_unauthorized(&refreshed, summary, &summary_url, summary_body),
         retry_new_response_if_unauthorized(&refreshed, paid, &paid_url, paid_body),
@@ -622,18 +637,13 @@ async fn get_with_account(account: &Value, url: &str) -> Value {
 
 async fn authenticated_get(account: &Value, url: &str) -> Value {
     let config = load_checkin_config();
-    let mut working = ensure_fresh_token(account.clone(), &config).await;
+    let working = ensure_fresh_token(account.clone(), &config).await;
     let mut response = get_with_account(&working, url).await;
-    if is_unauthorized(&response)
-        && working.get("needs_relogin").and_then(Value::as_bool) != Some(true)
-        && !working
-            .get("refresh_token")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .is_empty()
-    {
-        working = refresh_account_token(working).await;
-        response = get_with_account(&working, url).await;
+    if is_unauthorized(&response) && can_refresh(&working) {
+        let refreshed = refresh_account_token(working.clone()).await;
+        if can_retry_with(&working, &refreshed) {
+            response = get_with_account(&refreshed, url).await;
+        }
     }
     response
 }
@@ -924,7 +934,10 @@ pub async fn get_credit_expiry(account: &Value) -> Value {
                 {
                     // 补到的企业 ID 回写账号库：以后查积分/刷新直接带 X-Enterprise-Id 头
                     obj.insert("enterpriseId".to_string(), Value::String(id.clone()));
-                    let _ = crate::modules::account::upsert_account(&enterprise_account);
+                    // 查询期间可能发生刷新或重新授权，不能把请求前的整条账号写回。
+                    let _ = crate::modules::account::update_current_account(account, |current| {
+                        current["enterpriseId"] = Value::String(id.clone());
+                    });
                 }
                 resolved
             }
@@ -950,23 +963,38 @@ pub async fn get_credit_expiry(account: &Value) -> Value {
         return credit_result(account, resources, now);
     }
 
+    // 任一分支收到明确拒绝时，不再通过旧接口发起额外查询。
+    let results = [&responses.summary, &responses.paid, &responses.free];
+    let refusal = first_refusal(results).or_else(|| {
+        if refresh_blocked(&responses.account) || responses.refresh_attempted {
+            results.into_iter().find(|response| is_unauthorized(response))
+        } else {
+            None
+        }
+    });
+    if let Some(refusal) = refusal {
+        return json!({
+            "ok": false,
+            "accountId": account_id,
+            "accountName": account_display_name(account),
+            "error": response_error(refusal),
+        });
+    }
+
     // 旧接口回退必须复用三路请求已刷新过的账号，避免再次拿原始 refresh token
     // 发起第二次刷新并把刚落盘的新 token 覆盖成失效状态。
-    let mut fallback_account = responses.account;
+    let fallback_account = responses.account;
     let mut response = fetch_legacy_user_resource(&fallback_account).await;
     if is_unauthorized(&response)
         && !responses.refresh_attempted
-        && fallback_account.get("needs_relogin").and_then(Value::as_bool) != Some(true)
-        && !fallback_account
-            .get("refresh_token")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .is_empty()
+        && can_refresh(&fallback_account)
     {
         // 新接口没有触发过 401 刷新时，仍保留旧接口原有的一次重试能力；
         // 若新接口已刷新过，则禁止这里再次刷新，保证一次查询最多一次 401 refresh。
-        fallback_account = refresh_account_token(fallback_account).await;
-        response = fetch_legacy_user_resource(&fallback_account).await;
+        let refreshed = refresh_account_token(fallback_account.clone()).await;
+        if can_retry_with(&fallback_account, &refreshed) {
+            response = fetch_legacy_user_resource(&refreshed).await;
+        }
     }
     if is_success(&response) && has_resource_accounts(&response) {
         let resources = resource_accounts(&response)
@@ -986,6 +1014,40 @@ pub async fn get_credit_expiry(account: &Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wrapped_denials_do_not_trigger_credit_refresh_or_transport_retries() {
+        for response in [
+            json!({"code":401, "error":{"code":"11128"}}),
+            json!({"code":-1, "message":"token", "data":{"code":11140}}),
+            json!({"code":403, "message":"{\"code\":10085}"}),
+            json!({"code":401, "retry_policy":{"retry":false}}),
+            json!({"code":401, "message":"<html>401 Authorization Required</html>"}),
+        ] {
+            assert!(!is_unauthorized(&response), "{response}");
+            assert!(!is_transport_error(&response), "{response}");
+            let unauthorized = json!({"code":401});
+            assert_eq!(first_refusal([&unauthorized, &response, &Value::Null]), Some(&response));
+        }
+        assert!(is_unauthorized(&json!({"code":401, "requestId":"11128"})));
+        assert!(!is_transport_error(&json!({"code":-1, "http_status":403, "message":"failed"})));
+    }
+
+    #[test]
+    fn rejected_or_unchanged_credentials_never_retry_credit_queries() {
+        let previous = json!({"access_token":"old", "refresh_token":"rt"});
+        assert!(can_refresh(&previous));
+        assert!(!can_retry_with(&previous, &previous));
+        assert!(!can_retry_with(&previous, &json!({"access_token":null})));
+        let mut current = json!({"access_token":"new", "refresh_token":"rt"});
+        assert!(can_retry_with(&previous, &current));
+        current["refresh_failure"] = json!(crate::modules::account::API_INVALID_GRANT);
+        assert!(!can_refresh(&current));
+        assert!(!can_retry_with(&previous, &current));
+        for code in [11128, 11140] {
+            assert!(!is_unauthorized(&json!({"code":code, "msg":"token 401"})));
+        }
+    }
 
     #[test]
     fn parses_enterprise_usage_with_limit_and_unlimited() {
@@ -1376,7 +1438,7 @@ mod tests {
         });
         let message = response_error(&resp);
         assert!(!message.contains('<'), "不得把 HTML 标签透出：{message}");
-        assert!(message.contains("重新登录"), "应给出可操作提示：{message}");
+        assert!(message.contains("401") && !message.contains("重新登录"), "{message}");
 
         assert!(looks_like_gateway_html("<html><head><title>x</title>"));
         assert!(looks_like_gateway_html("  \n<!DOCTYPE html>"));
@@ -1384,10 +1446,11 @@ mod tests {
         assert!(!looks_like_gateway_html(""));
 
         // 没有 message 的 401/403 也要给出人能读的话。
-        assert_eq!(
-            response_error(&json!({"code": 401})),
-            "账号凭据无效或已过期，请重新登录（HTTP 401）"
-        );
+        for code in [401, 403] {
+            let message = response_error(&json!({"code": code}));
+            assert!(message.contains(&code.to_string()));
+            assert!(!message.contains("失效") && !message.contains("重新登录"));
+        }
     }
 
     /// 正常 JSON 错误文案必须原样保留 —— 别把 WAF 的 10085 提示也吞掉。
